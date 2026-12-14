@@ -63,4 +63,4 @@ python3 tools/build.py --app p2b --release --no-obfuscate \
 
 ## 许可证
 
-待作者确认（占位）。在此之前保留所有权利。
+GNU General Public License v3.0（GPL-3.0），全文见 [LICENSE](LICENSE)。
