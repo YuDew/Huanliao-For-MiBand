@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "target_id": "xiaomi-band-10-3.1.33",
+  "firmware_sha256": "f8d5e314c6297e43d24078c5dc1f3b7205612d9a49f8d29d2ec45a2f959b9df7",
+  "status": "PORT_DRAFT_NOT_PROBED",
+  "device_status": "NOT_PROBED",
+  "note": "Draft port from 3.1.28 profile. CORRECTED 2026-12-10 by the Unicorn run: umem_slot is 0x20093708 in 3.1.33 (was 0x200936A8 in 3.1.28). CORRECTED 2026-12-10 by the r3 debug (PORT-3.1.33-R3-FIX.md): mpu_bitmap is 0x200C9970 in 3.1.33 (was 0x200C98E4 in 3.1.28, which occurs nowhere in the 3.1.33 image). Evidence: three independent MPU functions use 0x200C9970 as the region bitmap  -  configure-all 0x0c55a300 (ldr fp, pool 0x0c55a3b8; sets bit 1<<region on success), alloc 0x0c55a3d0 (pool 0x0c55a424; scans and sets first free bit), free 0x0c55a428/0x0c55a444 (pool 0x0c55a464; clears bit 1<<region). Boot MPU init 0x0c55a598 (single caller 0x0c5710b6) configures the 3-entry stock table at 0x0c0a1b18 (bits 0-2) plus one dynamic region [0x2007aaa0, +0x2980) via alloc (bit 3), so the runtime value is 0x0f as the loader expects. Umem heap bounds 0x3C337078/0x3CFEFFF8 were re-derived from the 3.1.33 image (not copied): init literals at 0x0c0edc04/0x0c0edc08 give base 0x3C336F00 / end 0x3CFF0000, and mm_initialize 0x0c121a98 writes descriptor+0x1c = base+0x178 and descriptor+0x20 = end-8. Only the three fingerprint spans in this file were re-verified by exact search (see PORT-3.1.33.md); all 36 fingerprint entries in the built profile were verified byte-identical against the 3.1.33 image. MAIR0 (0x00447722) and MPU_CTRL (5) were NOT independently re-derived for 3.1.33: MPU_CTRL=5 follows from the ID_AFR0 veneer fn (0x0c0ab944: [0xE000ED4C]&3 == 0 on Cortex-M33, so enable sets 4|1); MAIR0's writer was not located in the image, so it is same-as-3.1.28 by code-path identity only - the loader now reports it as MAIR0 if it fails on-band.",
+  "umem_slot": "0x20093708",
+  "umem_descriptor": "0x3C336F00",
+  "heap_start": "0x3C337078",
+  "heap_end": "0x3CFEFFF8",
+  "mpu_bitmap": "0x200C9970",
+  "cache_d_clean": "0x0C56B3F3",
+  "cache_i_invalidate": "0x0C0A181F",
+  "cache_barrier": "0x0C55A207",
+  "fingerprint_spans": [
+    {
+      "address": "0x0C0A1800",
+      "size": 44,
+      "role": "cache enable/invalidate body and both controller literals",
+      "shift_vs_3_1_28": "0x0 (verified: evidence 0x0c0a181c exact at same address)"
+    },
+    {
+      "address": "0x0C56B3F0",
+      "size": 28,
+      "role": "cache clean body and both controller literals",
+      "shift_vs_3_1_28": "+0x1148 (verified: evidence 0x0c56a2a8 exact at 0x0c56b3f0)"
+    },
+    {
+      "address": "0x0C55A204",
+      "size": 12,
+      "role": "barrier tail; callable starts at +2, after MPU write",
+      "shift_vs_3_1_28": "+0x1148 (verified: evidence 0x0c5590bc exact at 0x0c55a204; dsb+isb+bx at 0x0c55a206)"
+    }
+  ]
+}
