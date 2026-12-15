@@ -10,18 +10,24 @@
     ],
     "icon": "icon.png",
     "cover": "cover.png",
-    "author": "CoolApk@Chengp",
-    "links": [
+    "author": [
       {
-        "name": "GitHub 仓库",
-        "url": "https://github.com/YuDew/Huanliao-For-MiBand"
+        "name": "CoolApk@Chengp"
       }
     ]
   },
+  "links": [
+    {
+      "icon": "github-logo",
+      "title": "GitHub 仓库",
+      "url": "https://github.com/YuDew/Huanliao-For-MiBand"
+    }
+  ],
   "downloads": {
     "xmb10": {
       "version": "1.0.0-beta.6",
       "file_name": "o66cn-3.1.33-huanliao-1.0.0-beta.6.bin"
     }
-  }
+  },
+  "ext": {}
 }
