@@ -21,14 +21,14 @@
   },
   "links": [
     {
-      "icon": "github-logo",
       "title": "开源仓库",
-      "url": "https://github.com/YuDew/Huanliao-For-MiBand"
+      "url": "https://github.com/YuDew/Huanliao-For-MiBand",
+      "icon": "github-logo"
     },
     {
-      "icon": "user",
       "title": "作者主页",
-      "url": "https://github.com/YuDew"
+      "url": "https://github.com/YuDew",
+      "icon": "user"
     }
   ],
   "downloads": {
