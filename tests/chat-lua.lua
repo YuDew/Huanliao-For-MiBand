@@ -235,4 +235,49 @@ do
  check(ep.receive(frame) and ep.history[3].text=='hi','phone protocol frame receive')
 end
 
+
+-- beta.12: pair accept rides the fragile notify direction;
+-- it must keep retrying well past a message's 6 tries, and a
+-- duplicate pair request re-queues a fresh accept.
+do
+ local sent = {}
+ local now = 0
+ local ep = Chat.new({send=function(d) sent[#sent+1]=d end,
+  now=function() return now end,
+  on_pair=function(code) return code=='1234' end})
+ ep.receive(Chat.frame(4,0,0,1,'1234|小环'))
+ local accepts = 0
+ for _, d in ipairs(sent) do if d:byte(3)==5 then accepts=accepts+1 end end
+ check(accepts==1, 'beta.12 accept sent')
+ for _=1,20 do now=now+Chat.ACK_TIMEOUT; ep.tick() end
+ accepts = 0
+ for _, d in ipairs(sent) do if d:byte(3)==5 then accepts=accepts+1 end end
+ check(accepts>=10, 'beta.12 accept retries past message limit: '..accepts)
+ check(ep.current==nil, 'beta.12 accept retry bounded')
+ ep.receive(Chat.frame(4,0,0,1,'1234|小环'))
+ local last = sent[#sent]
+ check(last and last:byte(3)==5, 'beta.12 duplicate pair re-accepts')
+end
+
+
+-- beta.27: dedupe window (older seq redelivered after a newer
+-- one), paired transition fires once, failed resend-all.
+do
+ local sent={};local now=0;local paired_calls=0
+ local ep=Chat.new({send=function(d)sent[#sent+1]=d end,
+  now=function()return now end,
+  on_paired=function()paired_calls=paired_calls+1 end})
+ ep.receive(Chat.frame(1,5,0,1,'one'))
+ ep.receive(Chat.frame(1,6,0,1,'two'))
+ ep.receive(Chat.frame(1,5,0,1,'one'))
+ check(#ep.history==2,'beta.27 older seq redelivery deduped')
+ ep.receive(Chat.frame(5,0,0,1,'小环'))
+ ep.receive(Chat.frame(5,0,0,1,'小环'))
+ check(ep.paired and paired_calls==1,'beta.27 on_paired fires once')
+ ep.history[#ep.history+1]={dir='me',state='failed',seq=9,text='again'}
+ ep.history[#ep.history+1]={dir='me',state='failed',seq=10,text='twice'}
+ check(ep.resend_all_failed()==2,'beta.27 resend all failed queued')
+ check(ep.history[#ep.history].state=='sending','beta.27 resent bubble sending')
+end
+
 print('chat-lua: ' .. tests .. ' checks passed')

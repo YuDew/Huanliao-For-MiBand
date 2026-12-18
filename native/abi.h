@@ -25,6 +25,7 @@
 #define clean_d FW(0x0c56a2ab, void, void)
 #define invalidate_i FW(0x0c0a181f, void, void)
 #define barrier FW(0x0c5590bf, void, void)
+#define send_response FW(0x0c4d3471, int, const void *, uint32_t, const void *, uint32_t)
 #endif
 
 #define list_first FW(0x0c4c641d, void *, void *)

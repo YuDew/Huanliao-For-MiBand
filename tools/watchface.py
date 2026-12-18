@@ -2,7 +2,11 @@
 
 Kind 0 is the draw list, including the node that starts Lua. Keep that node
 in every normal style, remove native draw references, and replace all five
-reachable scripts. Retain the stock assets, previews and descriptor layout.
+reachable scripts. The five styles share one appended Lua blob (the stock
+template likewise shares kind-5 resources across styles); appending the
+same ~438 KB chunk five times made a 3.49 MB package whose watchface sync
+could stall/reboot on a band with less free storage (beta.33 field report).
+Retain the stock assets, previews and descriptor layout.
 """
 import hashlib
 import struct
@@ -66,6 +70,7 @@ def repack(template, source, *, face_id=FACE_ID, title="迷路遥控"):
     result[0x28:0x68] = face_id.encode().ljust(64, b"\0")
     result[0x68:0xA0] = title.encode().ljust(56, b"\0")
     styles = struct.unpack_from("<H", template, 0x1C)[0]
+    shared = None  # (offset, size) of the single appended Lua blob
     for style in range(styles):
         draws = [r for r in records if r[:2] == (style, 0)]
         scripts = []
@@ -82,11 +87,13 @@ def repack(template, source, *, face_id=FACE_ID, title="迷路遥控"):
         # changes. AOD is blank; it must not start a second BLE worker.
         struct.pack_into("<I", result, 0xB0 + style * 0xA0, len(scripts))
         for draw, script in scripts:
-            _, name, _ = lua_blob(template, script)
-            blob = (len(source).to_bytes(3, "little") + bytes([len(name)])
-                    + bytes(16) + name + source)
-            struct.pack_into("<II", result, script[3] + 8, len(result), len(blob))
-            result.extend(blob)
+            if shared is None:
+                _, name, _ = lua_blob(template, script)
+                blob = (len(source).to_bytes(3, "little") + bytes([len(name)])
+                        + bytes(16) + name + source)
+                shared = (len(result), len(blob))
+                result.extend(blob)
+            struct.pack_into("<II", result, script[3] + 8, shared[0], shared[1])
             # First active draw entry is ID 0, pointing at the original Lua
             # node's payload (same style-specific Lua ID and coordinates).
             _, flags, _, _ = struct.unpack_from("<4I", template, draw[3])

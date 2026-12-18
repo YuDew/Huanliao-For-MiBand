@@ -26,6 +26,8 @@ M.MAX_FRAGS = 8
 M.ACK_TIMEOUT = 12 -- ticks (250 ms each) = 3 s
 M.MAX_TRIES = 6
 M.HISTORY_CAP = 100
+M.QUEUE_CAP = 16 -- beta.20: bounded send queue, drop-oldest
+M.FRIENDS_CAP = 32
 M.PHRASES = {
  '你好', '在吗？', '好的', '收到', '等我一下', '马上到',
  '在哪里？', '吃饭了吗', '晚安', '谢谢', '哈哈哈', '厉害',
@@ -78,10 +80,10 @@ function M.split_text(text, limit)
 end
 
 local function escape(s)
- return (s:gsub('[%%\t\n\r]', function(c) return string.format('%%%02X', c:byte()) end))
+ return (tostring(s or ''):gsub('[%%\t\n\r]', function(c) return string.format('%%%02X', c:byte()) end))
 end
 local function unescape(s)
- return (s:gsub('%%(%x%x)', function(h) return string.char(tonumber(h, 16)) end))
+ return (tostring(s or ''):gsub('%%(%x%x)', function(h) return string.char(tonumber(h, 16)) end))
 end
 
 -- History store: line 1 = meta (next_seq, nickname), then one
@@ -89,19 +91,24 @@ end
 -- dir: 'me' | 'peer'; state: sending|delivered|failed|recv.
 function M.store_load(store)
  local hist, meta = {}, { next_seq = 1, nickname = M.NICKNAMES[1] }
- local raw = store and store.read and store.read()
- if not raw then return hist, meta end
+ local ok, raw = pcall(function() return store and store.read and store.read() end)
+ if not ok or type(raw) ~= 'string' then return hist, meta end
+ if #raw > 65536 then raw = raw:sub(1, 65536) end
  local first = true
  for line in (raw .. '\n'):gmatch('([^\n]*)\n') do
   if line ~= '' then
    if first then
     first = false
     local seq, nick = line:match('^meta\t(%d+)\t(.*)$')
-    if seq then meta.next_seq = tonumber(seq); meta.nickname = unescape(nick) end
+    if seq then meta.next_seq = (tonumber(seq) or 1) % 256
+     meta.nickname = unescape(nick):sub(1, 64)
+     if meta.nickname == '' then meta.nickname = M.NICKNAMES[1] end end
    else
     local dir, state, seq, text = line:match('^(%a+)\t(%a+)\t(%d+)\t(.*)$')
     if dir and (dir == 'me' or dir == 'peer') then
-     hist[#hist + 1] = { dir = dir, state = state, seq = tonumber(seq), text = unescape(text) }
+     hist[#hist + 1] = { dir = dir, state = state, seq = (tonumber(seq) or 0) % 256,
+      text = unescape(text):sub(1, 512) }
+     while #hist > M.HISTORY_CAP do table.remove(hist, 1) end
     end
    end
   end
@@ -111,6 +118,8 @@ end
 
 function M.store_save(store, hist, meta)
  if not store or not store.write then return false end
+ hist = hist or {}; meta = meta or { next_seq = 1, nickname = '' }
+ meta.next_seq = (tonumber(meta.next_seq) or 1) % 256
  while #hist > M.HISTORY_CAP do table.remove(hist, 1) end
  local lines = { 'meta\t' .. (meta.next_seq % 256) .. '\t' .. escape(meta.nickname or '') }
  for _, e in ipairs(hist) do
@@ -169,13 +178,15 @@ end
 -- 'name:<nickname>' before any address was captured.
 function M.friends_load(store)
  local out = {}
- local raw = store and store.read and store.read()
- if not raw then return out end
- for line in (raw .. '\n'):gmatch('([^\n]*)\n') do
+ local ok, raw = pcall(function() return store and store.read and store.read() end)
+ if not ok or type(raw) ~= 'string' then return out end
+ for line in (raw:sub(1, 32768) .. '\n'):gmatch('([^\n]*)\n') do
   local addr, name, code, last = line:match('^([^\t]+)\t([^\t]*)\t([^\t]*)\t(.*)$')
   if addr then
-   out[#out + 1] = { addr = unescape(addr), name = unescape(name),
-    code = unescape(code), last = unescape(last) }
+   local f = { addr = unescape(addr):sub(1, 64), name = unescape(name):sub(1, 64),
+    code = unescape(code):sub(1, 16), last = unescape(last):sub(1, 256) }
+   if (f.addr ~= '' or f.name ~= '') and not M.friend_find(out, f.addr, f.name)
+      and #out < M.FRIENDS_CAP then out[#out + 1] = f end
   end
  end
  return out
@@ -183,7 +194,8 @@ end
 function M.friends_save(store, list)
  if not store or not store.write then return false end
  local lines = {}
- for _, f in ipairs(list) do
+ for i, f in ipairs(list or {}) do
+  if i > M.FRIENDS_CAP then break end
   lines[#lines + 1] = table.concat({ escape(f.addr or ''), escape(f.name or ''),
    escape(f.code or ''), escape(f.last or '') }, '\t')
  end
@@ -218,8 +230,9 @@ end
 -- STEP-BUSY). key=value lines, values escaped.
 function M.session_load(store)
  local out = {}
- local raw = store and store.read and store.read()
- if not raw then return out end
+ local ok, raw = pcall(function() return store and store.read and store.read() end)
+ if not ok or type(raw) ~= 'string' then return out end
+ raw = raw:sub(1, 8192)
  for line in (raw .. '\n'):gmatch('([^\n]*)\n') do
   local k, v = line:match('^([%w_]+)=(.*)$')
   if k then out[k] = unescape(v) end
@@ -228,8 +241,9 @@ function M.session_load(store)
 end
 function M.session_save(store, session)
  if not store or not store.write then return false end
+ session = session or {}
  local keys = {}
- for k in pairs(session) do keys[#keys + 1] = k end
+ for k in pairs(session) do if #keys < 32 then keys[#keys + 1] = k end end
  table.sort(keys)
  local lines = {}
  for _, k in ipairs(keys) do
@@ -265,16 +279,22 @@ function M.new(opts)
   store = opts.store, on_change = opts.on_change or function() end,
   log = opts.log or function() end,
   queue = {}, current = nil, assembly = nil, last_done_seq = nil,
+  done_seqs = {}, done_order = {},
   peer_name = nil, paired = false,
   on_pair = opts.on_pair, on_paired = opts.on_paired,
   on_group = opts.on_group, plain = opts.plain or false,
   stats = { tx = 0, rx = 0, ack = 0, retry = 0, dup = 0, raw = 0 } }
  ep.history, ep.meta = M.store_load(opts.store)
  local function save() M.store_save(ep.store, ep.history, ep.meta) end
- local function changed() save(); ep.on_change() end
+ local function changed()
+  while #ep.history > M.HISTORY_CAP do table.remove(ep.history, 1) end
+  local ok = pcall(save); if not ok then ep.log('chat save failed') end
+  pcall(ep.on_change)
+ end
 
  local function transmit(msg)
-  ep.send(M.frame(msg.kind, msg.seq, msg.idx, #msg.frags, msg.frags[msg.idx + 1]))
+  local ok = pcall(ep.send, M.frame(msg.kind, msg.seq, msg.idx, #msg.frags, msg.frags[msg.idx + 1]))
+  if not ok then ep.log('chat send failed') end
   ep.stats.tx = ep.stats.tx + 1
   msg.tries = msg.tries + 1
   msg.deadline = ep.now() + M.ACK_TIMEOUT
@@ -289,6 +309,11 @@ function M.new(opts)
   if #frags > M.MAX_FRAGS then return nil, '消息太长' end
   local seq = (kind == 3 or kind == 4 or kind == 5) and 0 or ep.meta.next_seq
   if seq ~= 0 then ep.meta.next_seq = (ep.meta.next_seq + 1) % 256 end
+  while #ep.queue >= M.QUEUE_CAP do
+   local dropped = table.remove(ep.queue, 1)
+   if dropped.entry then dropped.entry.state = 'failed' end
+   ep.log('chat queue full, dropped oldest')
+  end
   ep.queue[#ep.queue + 1] = { kind = kind, seq = seq, frags = frags,
    idx = 0, tries = 0, entry = entry, on_done = on_done }
   pump()
@@ -358,6 +383,19 @@ function M.new(opts)
   end
   return false
  end
+ -- beta.27: after a reconnect, every failed own message is
+ -- re-queued once (same history entry, new seq) so an idle
+ -- disconnect does not strand bubbles at 失败/… forever.
+ function ep.resend_all_failed()
+  local n = 0
+  for _, e in ipairs(ep.history) do
+   if e.dir == 'me' and e.state == 'failed' then
+    e.state = 'sending'; enqueue(1, e.text, e); n = n + 1
+   end
+  end
+  if n > 0 then changed() end
+  return n
+ end
  function ep.has_failed()
   for _, e in ipairs(ep.history) do
    if e.dir == 'me' and e.state == 'failed' then return true end
@@ -382,7 +420,17 @@ function M.new(opts)
   return n
  end
 
+ local function mark_done(typ, seq)
+  local key = typ .. ':' .. seq
+  if ep.done_seqs[key] then return end
+  ep.done_seqs[key] = true
+  ep.done_order[#ep.done_order + 1] = key
+  while #ep.done_order > 16 do
+   ep.done_seqs[table.remove(ep.done_order, 1)] = nil
+  end
+ end
  function ep.receive(data)
+  if type(data) ~= 'string' or #data > 64 then return false end
   local typ, seq, frag, total, payload = M.parse(data)
   if not typ then
    -- test24: bare plain-text write -> peer bubble (state raw),
@@ -418,8 +466,12 @@ function M.new(opts)
   end
   -- Message/hello fragment: always ack (even duplicates, the
   -- earlier ack may be the frame that was lost).
-  ep.send(M.frame(2, seq, frag, total, ''))
-  if (typ == 1 or typ == 6) and seq == ep.last_done_seq then
+  pcall(ep.send, M.frame(2, seq, frag, total, ''))
+  -- beta.27: dedupe window, not just the last seq. With the
+  -- mailbox poll + ack retries, an older fragment can be
+  -- redelivered after a newer message completed; last-seq-only
+  -- dedupe then showed a duplicate bubble.
+  if (typ == 1 or typ == 6) and ep.done_seqs[typ .. ':' .. seq] then
    ep.stats.dup = ep.stats.dup + 1
    return true
   end
@@ -450,15 +502,18 @@ function M.new(opts)
     end
    elseif typ == 5 then
     ep.peer_name = text ~= '' and text or ep.peer_name
+    local first = not ep.paired
     ep.paired = true
     ep.log('chat paired peer=' .. text)
-    if ep.on_paired then ep.on_paired(text) end
+    -- Accept retries (mailbox redelivery) must not re-fire the
+    -- paired transition / yank the UI again.
+    if first and ep.on_paired then ep.on_paired(text) end
    elseif typ == 6 then
-    ep.last_done_seq = seq
+    ep.last_done_seq = seq; mark_done(typ, seq)
     ep.history[#ep.history + 1] = { dir = 'peer', state = 'group', seq = seq, text = text }
     if ep.on_group then ep.on_group(text) end
    else
-    ep.last_done_seq = seq
+    ep.last_done_seq = seq; mark_done(typ, seq)
     ep.history[#ep.history + 1] = { dir = 'peer', state = 'recv', seq = seq, text = text }
    end
    changed()
@@ -469,7 +524,13 @@ function M.new(opts)
  function ep.tick()
   local cur = ep.current
   if cur and ep.now() >= cur.deadline then
-   if cur.tries >= M.MAX_TRIES then
+   -- beta.12: pair accept (kind 5) rides notify, the fragile
+   -- direction on hardware (beta.11: accept never arrived,
+   -- peer waited forever). Keep resending it far longer than
+   -- a message fragment; a duplicate pair request also
+   -- re-queues a fresh accept in receive(). Bounded still.
+   local max_tries = cur.kind == 5 and 12 or M.MAX_TRIES
+   if cur.tries >= max_tries then
     if cur.entry then cur.entry.state = 'failed' end
     local done = cur.on_done
     ep.log('chat give up seq=' .. cur.seq)

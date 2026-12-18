@@ -82,6 +82,14 @@
    (2, 0x13, 0x1c, 0x1f), not absolute handles. rc is the bluetoothd
    reply status byte (0 = queued/accepted, not proof of delivery). */
 #define notify_ipc137 FW(0x0c4c7bab, int, void *, const void *, uint32_t, const void *, uint32_t)
+/* beta.26 mailbox poll: SAL send_response (P2B-WRITE-PATH.md sec.5,
+   P2B-SERVER-HUNT.md: BL callers 0x0c4c6584/0x0c4ca7e2/0x0c4ca82a
+   inside SAL). (peer_addr_6, request_key, data, len); the gatts
+   submsg-3 static read replies exactly this way, and a
+   handler-backed read handler is expected to call it itself.
+   Our read handler never did, so a client read of TX h62 had no
+   reply path. beta.26 replies with the latest op37 frame. */
+#define send_response FW(0x0c4d3471, int, const void *, uint32_t, const void *, uint32_t)
 /* Advertising: params is a 0x1c-byte struct (interval u32 at +0x10); the
    wrapper returns a 12-byte adv struct (handle at +8) for ipc68_stop. */
 #define ipc67_start FW(0x0c4c7d85, void *, void *, const void *, const void *, uint32_t, const void *, uint32_t, uint32_t)
@@ -135,6 +143,17 @@
 #define lua_page_prepare FW(0x0c3826f1, void, void *)
 #define lua_page_size FW(0x0c26cc77, void, void *, uint32_t, uint32_t)
 #define miwear_lua_run FW(0x0c463e8d, void *, void *, const char *, void *)
+/* beta.31 widget tap-to-app: navigate_app is what the launcher
+   icon short-press (0x0c2bb6f4, event 4) calls with a zeroed
+   0x2c action, action+6 = app id (u16), action+8 = 1 priority,
+   animation pairs at +0x14/+0x20 (omittable: stock minimal
+   caller 0x0c2c8704 passes zero animation). It pre-checks the
+   id via the framework table and abandons with an eventbus
+   note instead of crashing when the page is gone; dispatch is
+   [[0x200816a0]+4]+0x18(id, param, anim1, anim2). The Lua
+   navigator module only has finish (close page), so there is
+   no Lua-layer launch; op40 is the launch path. */
+#define navigate_app FW(0x0c44f74d, int, void *)
 /* test23 boot.log stage markers from the native handler. fd API
    verified in firmware: open(path,flags,mode) 0x0c39547c (the
    fopen core 0x0c1ca310 calls it), write(fd,buf,len)

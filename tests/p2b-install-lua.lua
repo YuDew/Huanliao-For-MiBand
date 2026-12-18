@@ -16,13 +16,18 @@ os.time = function() return fake_now end
 
 local function make_lvgl()
   local objects = {}
-  local lvgl = {FLAG = {SCROLLABLE = 1, CLICKABLE = 2, HIDDEN = 3},
-    EVENT = {CLICKED = 1, DELETE = 2, SCREEN_UNLOADED = 3, SCREEN_LOADED = 4},
+  local point = {x = 0, y = 0}
+  local lvgl = {FLAG = {SCROLLABLE = 1, CLICKABLE = 2, HIDDEN = 3, GESTURE_BUBBLE = 4},
+    EVENT = {CLICKED = 1, DELETE = 2, SCREEN_UNLOADED = 3, SCREEN_LOADED = 4,
+             PRESSED = 5, RELEASED = 7, PRESS_LOST = 8, GESTURE = 9},
     ALIGN = {TOP_MID = 1, TOP_LEFT = 2, CENTER = 3}}
   function lvgl.HOR_RES() return 212 end
   function lvgl.VER_RES() return 520 end
   function lvgl.OPA(n) return n end
   function lvgl.Font(_, size) return size end
+  lvgl.indev = {get_act = function()
+    return {get_point = function() return point.x, point.y end,
+            get_gesture_dir = function() return 2 end} end}
   local function object(parent, props, kind)
     local o = {parent = parent, props = props, events = {}, flags = {}, kind = kind}
     function o:set(values) for k, v in pairs(values) do self.props[k] = v end end
@@ -42,7 +47,7 @@ local function make_lvgl()
     function timer:delete() end
     return timer
   end
-  return lvgl, objects, function() return timer end
+  return lvgl, objects, function() return timer end, point
 end
 
 local function fake_transport()
@@ -74,7 +79,7 @@ local function fake_transport()
 end
 
 local function load_app(app_mode)
-  local lvgl, objects, get_timer = make_lvgl()
+  local lvgl, objects, get_timer, point = make_lvgl()
   local BLE = {made = {}}
   function BLE.new()
     local t = fake_transport()
@@ -102,18 +107,43 @@ local function load_app(app_mode)
     end
     return table.concat(out, '\n')
   end
-  local function click(text)
+  local function click_raw(text)
     for _, o in ipairs(objects) do
       if o.kind == 'object' and o.events[lvgl.EVENT.CLICKED]
          and not o.flags[lvgl.FLAG.HIDDEN] then
         for _, c in ipairs(objects) do
           if c.parent == o and c.props.text == text then
+            point.x, point.y = 106, 260
+            if o.events[lvgl.EVENT.PRESSED] then o.events[lvgl.EVENT.PRESSED]() end
+            if o.events[lvgl.EVENT.RELEASED] then o.events[lvgl.EVENT.RELEASED]() end
             o.events[lvgl.EVENT.CLICKED](); return true
           end
         end
       end
     end
     return false
+  end
+  local function swipe_back()
+    point.x, point.y = 20, 260
+    objects[1].events[lvgl.EVENT.PRESSED]()
+    point.x, point.y = 140, 266
+    objects[1].events[lvgl.EVENT.RELEASED]()
+    return true
+  end
+  local function click(text)
+    if text == '‹ 返回' or text == '返回' then return swipe_back() end
+    if click_raw(text) then return true end
+    if text=='好友' then
+      for _=1,3 do swipe_back() end
+      return true
+    end
+    local target=text=='添加' and '添加好友' or text
+    if click_raw(target) then return true end
+    for _=1,3 do
+      if click_raw('') and click_raw(target) then return true end
+      swipe_back()
+    end
+    return click_raw('') and click_raw(target)
   end
   return {lvgl = lvgl, objects = objects, BLE = BLE, visible = visible,
           click = click, tick = function() get_timer().cb() end,
@@ -127,6 +157,10 @@ os.remove('/tmp/p2b-test.log')
 os.remove('/data/bandchat/history.txt') -- host-only: bubble chain starts clean
 os.remove('/data/bandchat/session.txt')
 os.remove('/data/bandchat/friends.txt')
+-- beta.24: stale widget pick from an older build; install
+-- must clear it so the first app open does not mis-jump.
+do local f = io.open('/data/bandchat/widget.txt', 'wb')
+  f:write('小环\n'); f:close() end
 
 -- Installer mode: idle home, install flow to APP-OK.
 local a = load_app(false)
@@ -151,7 +185,14 @@ check(t.sent[2] == 38, 'inject op 38 sent after attach')
 t.app = {2, 0x41, 0, 1, 0x3c801000, 0x3c802000, 0x41, 0x42, 0, 0, 0x3c803000, 1, 0, 0}
 t.completed = {op = 38, rc = 0}
 a.tick()
+check(t.sent[3] == 39, 'widget op 39 sent after inject (beta.23)')
+t.completed = {op = 39, rc = 0}
+a.tick()
 check(a.has('APP-OK'), 'installed page shows APP-OK')
+do local f = io.open('/data/bandchat/widget.txt', 'rb')
+  local raw = f and f:read('*a') or nil
+  if f then f:close() end
+  check(raw == '', 'install clears stale widget pick (beta.24)') end
 check(a.has('名表1'), 'installed page shows names count (BandChat name)')
 check(a.has('名字应为 BandChat'), 'installed page names the expected app name')
 check(not a.click('会话列表'), 'no chat entry on installer face')
@@ -178,7 +219,7 @@ check(b.has('APP-NOPATCH'), 'installed page shows APP-NOPATCH on rc -43')
 -- App mode: opens on conversation list, role select inside app.
 local c = load_app(true)
 check(c.has('BandChat'), 'app mode title')
-check(c.has('好友') and c.has('添加') and c.has('设置'), 'beta.3 bottom tabs in app')
+check(not c.has('设置'), 'beta.18 no bottom bar')
 do local f = io.open('/data/bandchat/boot.log', 'rb')
   local raw = f and f:read('*a') or ''
   if f then f:close() end
@@ -240,7 +281,7 @@ check(d.has('小环'), 'peer nickname from hello frame')
 set_rx(2, string.char(0x42,0x43,0x01,0x01,0x00,0x01,0xe4,0xbd,0xa0,0xe5,0xa5,0xbd,0x04))
 d.tick(); drain(); d.tick()
 check(d.has('你好'), 'peer white bubble shows 你好')
-check(d.click('快捷语'), 'phrase page')
+check(d.click('输入消息'), 'phrase page')
 check(d.click('好的'), 'send phrase 好的')
 check(d.has('好的'), 'own green bubble shows 好的')
 -- Bubble text labels: children of bubble bg, local x_ofs=10,
@@ -248,7 +289,7 @@ check(d.has('好的'), 'own green bubble shows 好的')
 local bubble_texts = 0
 for _, o in ipairs(d.objects) do
   if o.kind == 'label' and o.parent and o.parent.kind == 'object'
-     and o.parent.props.w == 140 and not o.flags[d.lvgl.FLAG.HIDDEN] then
+     and o.parent.props.w >= 64 and o.parent.props.w <= 152 and o.parent.props.h == 42 and o.parent.props.radius == 20 and not o.flags[d.lvgl.FLAG.HIDDEN] then
     bubble_texts = bubble_texts + 1
     check(o.props.align and o.props.align.x_ofs == 10,
       'bubble text in bubble-local coordinates')
@@ -273,9 +314,9 @@ if d.has('添加') then
   -- tap first friend/peer row by its preview text if present
   local _ = d.click('小环  小环：hello') or d.click('对方  小环：hello')
 end
-if d.has('打字') then
+if d.has('输入消息') then
   -- test25 T9 nine-grid: 6,4,4,2,6 -> candidate 你好 -> 发送.
-  check(d.click('打字'), 'ime page')
+  check(d.click('输入消息'), 'ime page via input card')
   check(d.has('6 mno'), 'T9 nine-grid shown')
   check(d.click('6 mno'), 'T9 key 6')
   check(d.click('4 ghi'), 'T9 key 4')
@@ -297,27 +338,26 @@ if d.has('打字') then
       if o.props.text == '对方' or o.props.text == '小环' then title_x = o.props.align.x_ofs end
     end
   end
-  check(back_x and title_x and back_x <= title_x,
-    'chat back/title no overlap back_end=' .. tostring(back_x)
-    .. ' title_x=' .. tostring(title_x))
+  check(back_x == nil and title_x ~= nil,
+    'beta.19 chat has no back button, title present')
 end
 
--- test24 top time: HH:MM label inside the top arc chord.
+-- beta.17 top time: one centred HH:MM label above the
+-- title, stock sleep-page style (not scattered arc glyphs).
 do
-  local found = false
+  local times = {}
   for _, o in ipairs(d.objects) do
     if o.kind == 'label' and o.props.text
        and o.props.text:match('^%d%d:%d%d$')
-       and not o.flags[d.lvgl.FLAG.HIDDEN] then
-      found = true
-      local a = o.props.align
-      check(a and a.y_ofs <= 20, 'time at very top')
-      check(a and a.x_ofs >= 40, 'time x inside arc inset, x=' .. tostring(a and a.x_ofs))
-      check(o.props.w and a.x_ofs + o.props.w <= 212 - 40,
-        'time right edge inside arc')
+       and not o.flags[d.lvgl.FLAG.HIDDEN]
+       and o.props.align and o.props.align.y_ofs <= 24 then
+      times[#times + 1] = o
     end
   end
-  check(found, 'top time label visible')
+  check(#times == 1, 'single centred time label, got ' .. #times)
+  local t = times[1]
+  check(t.props.align.x_ofs + t.props.w / 2 == 106,
+    'time label centred on screen')
 end
 
 -- test24 session restore: saved server session + resident
@@ -333,7 +373,12 @@ do
   local e = load_app(true)
   check(#e.BLE.made == 0, 'first screen before restore boot (release-2)')
   e.tick()
-  check(#e.BLE.made == 1, 'restore auto-boots transport after first frame')
+  -- beta.9: remembered server role no longer auto-broadcasts
+  -- on open; explicit tap reuses the live resident.
+  check(#e.BLE.made == 0, 'beta.9 no auto broadcast on open')
+  check(e.click('添加'), 'beta.9 add tab')
+  check(e.click('我是广播端'), 'beta.9 broadcast tap')
+  check(#e.BLE.made == 1, 'beta.9 transport on explicit tap')
   local et = e.BLE.made[1]
   et.srv[11] = 4 -- native srv.step advertising
   et.srv[10] = 1 -- adv_running
@@ -348,18 +393,16 @@ do
   end
   -- beta.5: silent restore lands on the friend list (never a
   -- hijacked chat/problem page); manual broadcast enters chat.
-  check(e.has('好友') and e.has('添加') and e.has('设置'),
-    'restore lands on friend list, no reconnect prompt')
   check(not e.has('STEP-BUSY'), 'no STEP-BUSY on restore')
-  check(e.click('添加'), 'restore add tab')
-  check(e.click('广播中'), 'restore broadcast tap')
-  check(e.has('打字') or e.has('快捷语'), 'manual broadcast enters chat')
+  check(e.has('输入消息') or e.has('输入消息'), 'manual broadcast enters chat')
   -- Nickname edit via IME + group page foundation.
   check(e.click('‹ 返回'), 'restore chat back to friend list')
   check(e.click('设置'), 'settings tab')
+  check(e.click('‹ 返回'), 'settings back to menu')
   check(e.click('群聊'), 'group page')
   check(e.has('多台同时连接真机未证'), 'group multi-connection labelled unproven')
   check(e.click('‹ 返回'), 'group back')
+  check(e.click('设置'), 'settings again for nickname')
   local nick_btn = nil
   for _, o in ipairs(e.objects) do
     if o.kind == 'label' and o.props.text
@@ -369,8 +412,8 @@ do
   check(nick_btn ~= nil, 'nickname button shown')
   check(e.click(nick_btn), 'nickname edit page')
   check(e.has('改昵称'), 'nickname IME page')
-  check(e.click('⌫'), 'nickname backspace')
-  check(e.click('⌫'), 'nickname backspace 2')
+  check(e.click('删除'), 'nickname backspace')
+  check(e.click('删除'), 'nickname backspace 2')
   check(e.click('9 wxyz'), 'nickname T9 key 9')
   check(e.click('2 abc'), 'nickname T9 key 2')
   check(e.click('空格'), 'nickname candidate via space')

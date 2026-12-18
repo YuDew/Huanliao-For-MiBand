@@ -27,7 +27,8 @@ local real_time = os.time
 os.time = function() return fake_now end
 
 local objects, timer_props, timer_handle = {}, nil, nil
-local lvgl = {FLAG = {SCROLLABLE = 1, CLICKABLE = 2, HIDDEN = 3},
+local point = {x = 0, y = 0}
+local lvgl = {FLAG = {SCROLLABLE = 1, CLICKABLE = 2, HIDDEN = 3, GESTURE_BUBBLE = 4},
               EVENT = {CLICKED = 1, DELETE = 2, SCREEN_UNLOADED = 3, SCREEN_LOADED = 4,
                        PRESSED = 5, PRESSING = 6, RELEASED = 7, PRESS_LOST = 8},
               ALIGN = {TOP_MID = 1, TOP_LEFT = 2, CENTER = 3}}
@@ -35,6 +36,16 @@ function lvgl.HOR_RES() return 212 end
 function lvgl.VER_RES() return 520 end
 function lvgl.OPA(n) return n end
 function lvgl.Font(_, size) return size end
+lvgl.indev = {get_act = function()
+  return {get_point = function() return point.x, point.y end} end}
+-- beta.19: no on-screen back buttons; right-swipe pops one level.
+local function swipe_back()
+  point.x, point.y = 20, 260
+  objects[1].events[lvgl.EVENT.PRESSED]()
+  point.x, point.y = 140, 266
+  objects[1].events[lvgl.EVENT.RELEASED]()
+  return true
+end
 local function object(parent, props, kind)
   local o = {parent = parent, props = props, events = {}, flags = {}, kind = kind}
   function o:set(values) for k, v in pairs(values) do self.props[k] = v end end
@@ -213,23 +224,57 @@ local function label_width(text)
   end
   return nil
 end
-local function click_button(text)
+local function click_button_raw(text)
   for _, o in ipairs(objects) do
-    if o.kind == 'object' and o.events[lvgl.EVENT.CLICKED] then
+    if o.kind == 'object' and o.events[lvgl.EVENT.CLICKED]
+       and not o.flags[lvgl.FLAG.HIDDEN] then
       -- The button's text label is its child label object.
       for _, c in ipairs(objects) do
-        if c.parent == o and c.props.text == text then o.events[lvgl.EVENT.CLICKED](); return true end
+        if c.parent == o and c.props.text == text then point.x, point.y = 106, 260
+            if o.events[lvgl.EVENT.PRESSED] then o.events[lvgl.EVENT.PRESSED]() end
+            if o.events[lvgl.EVENT.RELEASED] then o.events[lvgl.EVENT.RELEASED]() end
+            o.events[lvgl.EVENT.CLICKED](); return true end
       end
     end
   end
   return false
 end
+local function click_button(text)
+  if click_button_raw(text) then return true end
+  if text=='好友' then
+    for _=1,3 do if not swipe_back() then break end end
+    return true
+  end
+  local target=text=='添加' and '添加好友' or text
+  if click_button_raw(target) then return true end
+  for _=1,3 do
+    if click_button_raw('') and click_button_raw(target) then return true end
+    if not swipe_back() then break end
+  end
+  return click_button_raw('') and click_button_raw(target)
+end
 local function tick() timer_props.cb() end
 
 -- (a) SAFETY: face load is idle. Ticks with no tap start no transport
 -- and send no op — the test2 auto-start that reboot-looped the band.
+-- beta.14: home + capsule -> menu (添加好友/设置); route old tab clicks.
+local function click(text)
+  if click_raw(text) then return true end
+  if text=='好友' then
+    for _=1,3 do if not swipe_back() then break end end
+    return true
+  end
+  local target=text=='添加' and '添加好友' or text
+  if click_raw(target) then return true end
+  for _=1,3 do
+    if click_raw('') and click_raw(target) then return true end
+    if not swipe_back() then break end
+  end
+  return click_raw('') and click_raw(target)
+end
+
 check(has('BandChat'), 'app conv title shown')
-check(has('好友') and has('添加') and has('设置'), 'beta.3 tabs on friend list')
+check(not has('设置'), 'beta.18 no bottom bar')
 for _ = 1, 5 do tick() end
 check(#BLE.made == 0, 'no transport created on load')
 check(not has('安装到应用列表'), 'no installer UI inside app')
@@ -250,8 +295,8 @@ check(click_button('使用说明'), 'help button clickable')
 check(has('添加好友：广播端显示配对码'), 'help text shown')
 check(has('好友点开直连，免二次配对'), 'help page says friends reconnect without pairing')
 check_all_widths()
-check(button_width('‹ 返回') == 76, 'help back button width == 76 (below time strip)')
-check(click_button('‹ 返回'), 'help back button clickable')
+check(button_width('‹ 返回') == nil, 'beta.19 no back button on help')
+check(swipe_back(), 'help swipe back')
 check(has('删除当前会话记录'), 'back on settings after help')
 check(click_button('好友'), 'friends tab after help')
 check(has('对方'), 'back on conv after help')
@@ -286,7 +331,7 @@ check(has('<空文件>'), 'log page shows <空文件> for a 0-byte bttool log')
 os.remove('/tmp/bttool-adv.log')
 check(click_button('刷新'), 'log refresh button clickable a third time')
 check(has('<无文件>'), 'log page shows <无文件> again after the file is removed')
-check(click_button('‹ 返回'), 'log back button clickable')
+check(swipe_back(), 'log swipe back')
 check(has('对方'), 'back on conv after log page')
 
 -- Step 1: conv -> role -> broadcast. Transport starts; worker
@@ -294,7 +339,7 @@ check(has('对方'), 'back on conv after log page')
 check(click_button('对方  暂无消息'), 'conv row clickable')
 check(has('添加好友'), 'pair page in app')
 check((button_width('我是广播端') or 0) >= 80, 'boot button width >= 80 (beta.6 half row)')
-check((button_width('手机连接') or 0) >= 80, 'beta.6 phone button width >= 80')
+check(button_width('手机连接') == nil, 'beta.9 phone entry removed')
 check(click_button('手动分步'), 'manual steps button clickable (diagnostic path)')
 local t = BLE.made[1]
 check(t.started, 'transport started after tap')
@@ -325,7 +370,8 @@ check_all_widths()
 check((button_width('下一步：附加 op 1') or 0) >= 100, 'steps next button width >= 100')
 -- Steps back goes to the conv list (test22: no face fallback);
 -- tapping the conversation returns to the steps page.
-check(click_button('返回'), 'steps back button clickable')
+check(swipe_back(), 'steps swipe back one level')
+check(click_button('好友'), 'steps swipe to conv')
 check(has('对方'), 'back on conv after boot')
 check(click_button('对方  暂无消息'), 'conv row clickable after boot')
 -- test24: reopening the conversation resumes the session
@@ -380,12 +426,12 @@ t.completed = {op = 35, rc = 0}
 t.srv = ADV
 tick()
 -- Auto chain lands in chat; hello frame pumps as op 37.
-check(has('打字'), 'auto chain lands in chat')
+check(has('输入消息'), 'auto chain lands in chat')
 tick()
 check(t.sent[6] == 37, 'hello op 37 pumped in chat')
 t.completed = {op = 37, rc = 0}
 tick()
-check(click_button('‹ 返回'), 'chat back to friend list')
+check(swipe_back(), 'chat swipe back to friend list')
 check(click_button('诊断'), 'diagnostics steps page')
 check(has('6 广播 type5 已开'), 'type5 broadcast line shown')
 check(has('连接：等待手机'), 'GATT page waits for phone')

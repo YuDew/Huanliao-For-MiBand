@@ -1,7 +1,7 @@
 -- ime.lua: BandChat Chinese/English input, pure Lua 5.4, no deps.
 -- M.candidates(pinyin) -> up to 8 single-char candidates,
 -- exact syllable first, then prefix syllables fill the rest.
--- M.new() -> state {text, composing, mode='py'|'en'} with
+-- M.new() -> state {text, composing, mode='py'|'en'|'num'} with
 -- key/space/pick/backspace/toggle/clear/display/cands.
 local M = {}
 
@@ -462,24 +462,58 @@ State.__index = State
 -- or T9 digits (nine-grid keys); cands() dispatches on that.
 function State:key(ch)
   if type(ch) ~= 'string' or ch == '' then return false end
-  if self.mode == 'py' then
+  if self.mode == 'num' then
+    -- beta.19: 123 number mode commits digits literally
+    -- (nine-grid py/en keys could never enter a digit).
+    if ch:find('^[0-9]$') then
+      self.text = self.text .. ch
+      self.last = ch
+      self.en_key = nil
+    end
+  elseif self.mode == 'py' then
     if #self.composing < 16 then
       self.composing = self.composing .. ch:sub(1, 1):lower()
       self.page = 0
     end
   else
-    self.text = self.text .. ch
-    self.last = ch
+    -- beta.18 nine-grid English: digit keys multi-tap their
+    -- letters (2=abc...), same key cycles, a different key
+    -- or space commits. Plain letters still append (tests /
+    -- hardware keyboards).
+    local letters = ({['2']='abc',['3']='def',['4']='ghi',
+      ['5']='jkl',['6']='mno',['7']='pqrs',['8']='tuv',
+      ['9']='wxyz',['0']=' ',['1']='.,?!'})[ch]
+    if letters then
+      if self.en_key == ch and self.text ~= '' then
+        local cur = self.text:sub(-1)
+        local idx = letters:find(cur, 1, true)
+        if idx then
+          local nxt = letters:sub(idx % #letters + 1, idx % #letters + 1)
+          self.text = self.text:sub(1, -2) .. nxt
+          self.last = nxt
+          return true
+        end
+      end
+      self.en_key = ch
+      self.text = self.text .. letters:sub(1, 1)
+      self.last = letters:sub(1, 1)
+    else
+      self.en_key = nil
+      self.text = self.text .. ch
+      self.last = ch
+    end
   end
   return true
 end
 
 function State:cands()
-  ensure_dict()
+  -- beta.18: opening chat/IME must not wait on the
+  -- dictionary parse; only a real composing lookup loads it.
   if self.composing == '' then
     if self.mode == 'py' and self.last then return M.assoc(self.last) end
     return {}
   end
+  ensure_dict()
   if self.composing:find('^[2-9]+$') then
     return M.t9_candidates(self.composing, 32)
   end
@@ -513,6 +547,7 @@ function State:commit(s)
 end
 
 function State:space()
+  self.en_key = nil
   if self.mode == 'py' and self.composing ~= '' then
     local c = self:cands()
     self:commit(c[1] or self.composing)
@@ -544,12 +579,31 @@ function State:backspace()
 end
 
 function State:toggle()
+  self.en_key = nil
   if self.composing ~= '' then
     self.text = self.text .. self.composing
     self.composing = ''
   end
   self.page = 0
   self.mode = (self.mode == 'py') and 'en' or 'py'
+  return self.mode
+end
+
+-- beta.19: 123 key toggles the literal-digit mode, remembering
+-- py/en so tapping it again returns where the user was.
+function State:toggle_num()
+  self.en_key = nil
+  if self.composing ~= '' then
+    self.text = self.text .. self.composing
+    self.composing = ''
+  end
+  self.page = 0
+  if self.mode == 'num' then
+    self.mode = self.prev_mode or 'py'
+  else
+    self.prev_mode = self.mode
+    self.mode = 'num'
+  end
   return self.mode
 end
 

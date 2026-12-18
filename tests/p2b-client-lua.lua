@@ -146,10 +146,25 @@ check(has('连接端 test25'), 'client page title')
 tick()
 check(t.pending and t.pending.op == 2, 'auto scan op2 sent')
 t.ack(); tick()
+-- beta.9: first scan finds no BandChat (peer not broadcasting
+-- yet) and stops; the client must rescan on its own instead
+-- of sitting idle (搜不到 on hardware).
 t.event(1, 0, 0, string.char(9, 9, 9, 9, 9, 9, 0, 180, 0, 0, 7) .. '\6\9QCPW')
-t.event(1, 0, 0, string.char(6, 5, 4, 3, 2, 1, 0, 200, 0, 0, 10) .. '\9\9BandChat')
 tick()
-check(has('扫描设备2 BandChat1'), 'scan counts shown')
+check(has('BandChat0'), 'first scan no BandChat yet')
+t.event(3); tick()
+for _ = 1, 60 do
+  tick()
+  if t.pending and t.pending.op == 2 then break end
+end
+check(t.pending and t.pending.op == 2, 'beta.9 auto rescan op2 sent')
+t.ack(); tick()
+-- Peer recognised by service UUID alone, name absent.
+local adv = '\2\1\6\17\7' ..
+  '\213\196\179\162\241\224\157\140\171\71\246\229\212\195\178\161'
+t.event(1, 0, 0, string.char(6, 5, 4, 3, 2, 1, 0, 200, 0, 0, #adv) .. adv)
+tick()
+check(has('BandChat1'), 'beta.9 UUID-only peer counts as BandChat')
 check(has('BandChat 03:02:01') or has('BandChat'), 'BandChat device button shown')
 check(not has('QCPW'), 'non-BandChat device filtered')
 
@@ -157,53 +172,43 @@ check(not has('QCPW'), 'non-BandChat device filtered')
 tick()
 check(t.pending and t.pending.op == 3, 'stop scan op3 sent')
 t.ack(); t.event(3); tick(); tick()
+-- beta.10: pre-connect cleanup stops own broadcast/scan residue.
+check(t.pending and t.pending.op == 27, 'beta.10 stop broadcast residue op27')
+t.ack(-22); tick()
+check(t.pending and t.pending.op == 3, 'beta.10 stop scan residue op3')
+t.ack(); tick()
 check(t.pending and t.pending.op == 4, 'connect op4 sent')
+check(has('重试0'), 'beta.10 retry count shown on connection page')
 check(t.pending.data == string.char(6, 5, 4, 3, 2, 1), 'connect address is BandChat peer')
 t.event(4, 0, 0, string.char(6, 5, 4, 3, 2, 1)); tick()
 t.ack(); tick()
-check(t.pending and t.pending.op == 5, 'discovery op5 sent')
-
--- Discovery: FE95 stock range + BandChat C4D5 range 0x100..0x103.
-local function u16(u) return string.pack('<I4I2', 2, u) .. string.rep('\0', 14) end
-local function u128raw(hex) return string.pack('<I4', 16) .. P.unhex(hex) end
-local BC_SVC = 'D5 C4 B3 A2 F1 E0 9D 8C AB 47 F6 E5 D4 C3 B2 A1'
-local BC_TX = 'D6 C4 B3 A2 F1 E0 9D 8C AB 47 F6 E5 D4 C3 B2 A1'
-t.event(6, 1, 0x80, u16(0xfe95)); tick()
-t.event(6, 0x100, 0x103, u128raw(BC_SVC)); tick()
-t.ack(); t.event(6, 0, 0, string.rep('\0', 20)); tick()
-check(t.pending and t.pending.op == 6 and t.pending.a == 0x100,
-  'enumerate BandChat range only')
-local attrs = {
-  [0x100] = string.pack('<I2I2', 0x100, 0) .. u128raw(BC_SVC) .. string.pack('<I4I4', 0, 0),
-  [0x101] = string.pack('<I2I2', 0x101, 0) .. u16(0x2803) .. string.pack('<I4I4', 3, 0x1e),
-  [0x102] = string.pack('<I2I2', 0x102, 0) .. u128raw(BC_TX) .. string.pack('<I4I4', 3, 0x1e),
-  [0x103] = string.pack('<I2I2', 0x103, 0) .. u16(0x2902) .. string.pack('<I4I4', 4, 0),
-}
-for h = 0x100, 0x103 do
-  check(t.pending and t.pending.a == h, 'enumerate handle ' .. h)
-  t.ack(); t.event(11, h, 0, attrs[h]); tick()
-end
-check(t.pending and t.pending.op == 9 and t.pending.a == 0x102, 'subscribe op9 on TX')
-t.ack(); t.event(9, 0x102, 1); tick()
+-- beta.11: direct known handles first, no discovery walk
+-- (beta.10 died in full discovery, DISC-107/-110).
+check(t.pending and t.pending.op == 8 and t.pending.a == 63
+  and t.pending.data == '\1\0',
+  'beta.12 direct CCCD write h63')
+check(has('直连'), 'beta.11 strategy shown on connection page')
+t.ack(); t.event(8, 63); tick()
+check(t.pending and t.pending.op == 7 and t.pending.a == 63,
+  'beta.12 CCCD read-back verify')
+t.ack(); t.event(7, 63, 0, '\1\0'); tick()
 check(has('已连接'), 'connected shown in chat status')
-check(has('打字'), 'ready lands in chat (simplified connect)')
+check(has('输入消息'), 'ready lands in chat (simplified connect)')
 
--- Entering ready sends chat hello, then the pairing-code
--- request (type 4, code 1234 typed earlier).
+-- beta.8: entering ready sends the pairing-code request FIRST
+-- (type 4, code 1234 typed earlier; it carries our nickname,
+-- hello seq-0 queued ahead only delayed the handshake).
 tick()
-check(t.pending and t.pending.op == 8 and t.pending.data:sub(1, 2) == 'BC'
-  and t.pending.data:byte(3) == 3, 'chat hello frame op8')
-t.ack(); t.event(8, 0x102); tick()
--- Peer acks hello (type 2 seq 0) -> pair request goes out.
 local Chat2 = dofile('lua/chat.lua')
-t.event(10, 0x102, 0, Chat2.frame(2, 0, 0, 1, '')); tick(); tick()
-check(t.pending and t.pending.op == 8 and t.pending.data:byte(3) == 4
+check(t.pending and t.pending.op == 8 and t.pending.data:sub(1, 2) == 'BC'
+  and t.pending.data:byte(3) == 4
   and t.pending.data:find('1234', 1, true) ~= nil,
-  'pair request frame carries typed code')
-t.ack(); t.event(8, 0x102); tick()
+  'pair request frame first, carries typed code')
+t.ack(); t.event(8, 62); tick()
+check(has('配对确认中'), 'beta.12 PAIR confirming status shown')
 -- Peer acks pair request, then pair-accept (type 5) with name.
-t.event(10, 0x102, 0, Chat2.frame(2, 0, 0, 1, '')); tick()
-t.event(10, 0x102, 0, Chat2.frame(5, 0, 0, 1, '小环')); tick()
+t.event(10, 62, 0, Chat2.frame(2, 0, 0, 1, '')); tick()
+t.event(10, 62, 0, Chat2.frame(5, 0, 0, 1, '小环')); tick(); tick(); tick()
 check(has('小环'), 'paired peer nickname shown')
 do
   local f = io.open('/data/bandchat/friends.txt', 'rb')

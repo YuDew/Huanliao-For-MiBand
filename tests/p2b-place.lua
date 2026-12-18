@@ -21,9 +21,13 @@ local f = assert(io.open(path, 'rb'), 'cannot read ' .. path)
 local src = f:read('a'); f:close()
 local body = src:match('local function place%(obj,x,y,w,h%)\n(.-)\nend\n')
 assert(body, 'place() not found in ' .. path)
-assert(body:find('math.max(0,radius-y', 1, true) ~= nil,
-  'place() must use the end-cap dy (radius-y), not the centre distance')
-local env = {math = math, width = 212, height = 520,
+-- beta.17: place() is exact-grid, no arc-inset squeeze
+-- (that crushed the bottom bar on hardware). Pages lay out
+-- inside grid bands; tests/layout-beta17.lua asserts the
+-- resulting rectangles never overlap.
+assert(body:find('radius', 1, true) == nil,
+  'place() must not arc-clamp rectangles')
+local env = {math = math, width = 212, height = 520, DS = {margin = 16},
              lvgl = {ALIGN = {TOP_LEFT = 1}, FLAG = {HIDDEN = 1}}}
 local chunk = assert(load('local function place(obj,x,y,w,h)\n' .. body .. '\nend\nreturn place',
   'place', 't', env))
@@ -38,9 +42,9 @@ end
 -- (a) The four elements named in the on-band report: title, home
 -- buttons, back button. Exact numbers, old place() gave 0 for all.
 check(w_at(372, 56) == 180, 'home boot button y=372 w=180')
-check(w_at(442, 48) == 122, 'home help button y=442 w=122')
+check(w_at(442, 48) == 180, 'beta17 exact grid w=180 at bar band')
 check(w_at(86, 34) == 180, 'title y=86 w=180')
-check(w_at(26, 44) == 112, 'back button y=26 w=112')
+check(w_at(26, 44) == 180, 'beta17 exact grid w=180 at top')
 
 -- (b) Every (y,h) pair render() actually places, on every page
 -- (home, help, steps, running, problem). All must be full-width
@@ -125,10 +129,16 @@ check(src:find("button(1,'检查存活',332,44", 1, true) ~= nil,
   "step-6 alive button '检查存活' at y=332")
 check(src:find("button(4,'广播 B″", 1, true) == nil,
   "no B'' button at any slot in test9")
--- test9d: exactly one os.execute call must remain — adapter.run, the
--- transport's NSH `mw` channel. (test9 deleted it with B'' and boot
--- nil-called io.remove on band; see P2B-ONBAND-BUILD9D.md.)
-local _, n_exec = src:gsub('os%.execute%(', '')
+-- test9d: exactly one os.execute call must remain in the app
+-- shell — adapter.run, the transport's NSH `mw` channel.
+-- (test9 deleted it with B'' and boot nil-called io.remove
+-- on band; see P2B-ONBAND-BUILD9D.md.) beta.32/33: the
+-- system-widget tile script (WIDGET_SRC, a separate Lua
+-- chunk run in the home tile) legitimately uses os.execute
+-- for its mw post, and comments mention it; exclude both.
+local shell_src = src:gsub('local WIDGET_SRC=%[=%[.-%]=%]', '')
+shell_src = shell_src:gsub('%-%-[^\n]*', '')
+local _, n_exec = shell_src:gsub('os%.execute%(', '')
 check(n_exec == 1, 'exactly one os.execute call (adapter.run) in test9d')
 -- The single next button covers steps 1..4 only (step < 6).
 check(src:find("elseif app.step<6 then", 1, true) ~= nil,
@@ -148,13 +158,13 @@ check(src:find("'存活：'", 1, true) ~= nil,
   'alive summary line prefix present')
 -- The home page has the permanent log entry, and the log page shows
 -- the bttool first line, the SRAM opaque and the A″ constant.
-check(src:find("button(3,'查看上次日志',262,44", 1, true) ~= nil,
-  'installer log button at y=262 (test22 install-only face)')
-check(src:find("text(3,v.bttool,146,18,28)", 1, true) ~= nil,
+check(src:find("button(3,'查看上次日志',254,48", 1, true) ~= nil,
+  'installer log button at y=254 (test22 install-only face)')
+check(src:find("text(3,v.bttool,162,17,28)", 1, true) ~= nil,
   'log page shows the bttool first line large (font 18)')
 check(src:find("'SRAM opaque 0x%08x'", 1, true) ~= nil,
   'log page shows the boot sram opaque value')
-check(src:find("text(8,'广播 type5 opaque 0x200900d4',296,16,28)", 1, true) ~= nil,
+check(src:find("text(8,'广播 type5 opaque 0x200900d4',320,15,26)", 1, true) ~= nil,
   "log page shows the type5 opaque")
 -- The A″ step line names the constant, not an adv pointer.
 check(src:find("'6 广播 type5 已开'", 1, true) ~= nil,

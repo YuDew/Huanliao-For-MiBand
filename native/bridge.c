@@ -135,6 +135,29 @@ typedef struct {
      still localizable from the installer. */
   volatile uint32_t stage,obj;
  } app;
+ /* beta.16 widget probe diagnostics, read by Lua through
+    transport.peek(18928, 4): state (0 none, 1 registered),
+    rc, descriptor pointer, framework widget total after.
+    Appended after app so every earlier offset is unchanged;
+    sizeof(State) grows 18928 -> 18944. */
+ struct {
+  volatile uint32_t state,rc,desc,total;
+ } widget;
+ /* beta.26 mailbox (poll fallback for the broken notify
+    dispatch, PAIR-T through beta.25: CCCD verified, arm A9/9,
+    still receive 0). op37 stores the latest chat frame here
+    BEFORE the notify attempt; the TX read handler replies to
+    a client read of h62 with 'BM' + seq + len + frame via
+    send_response, so the connecting band can pull accept /
+    ack / message frames by polling read. Stop-and-wait chat
+    pacing means only the latest frame is ever outstanding in
+    this direction, so a latest-only mailbox loses nothing.
+    Appended after widget; sizeof(State) grows 18944 -> 18992.
+    Lua peeks seq/len/resp_count/resp_rc at State+18944. */
+ struct {
+  volatile uint32_t seq,len,resp_count,resp_rc;
+  uint8_t data[32];
+ } mailbox;
 } State;
 _Static_assert(offsetof(State,heartbeat)==596,"heartbeat ABI");
 _Static_assert(offsetof(State,events)==1024,"event ABI");
@@ -146,7 +169,9 @@ _Static_assert(offsetof(State,srv)==776,"server state ABI");
 _Static_assert(offsetof(State,notifications)==10104,"notification buffer ABI");
 _Static_assert(sizeof(Notification)==548,"notification slot ABI");
 _Static_assert(offsetof(State,app)==18872,"app state ABI");
-_Static_assert(sizeof(State)==18928,"state size ABI");
+_Static_assert(offsetof(State,widget)==18928,"widget state ABI");
+_Static_assert(offsetof(State,mailbox)==18944,"mailbox state ABI");
+_Static_assert(sizeof(State)==18992,"state size ABI");
 extern State *ble_state(void);
 static void copy(void *d,const void *s,uint32_t n) { uint8_t *a=d; const uint8_t *b=s; while(n--) *a++=*b++; }
 static void zero(void *d,uint32_t n) { uint8_t *a=d;while(n--) *a++=0; }
@@ -352,12 +377,29 @@ static void srv_write_handler(void *reg,const void *peer,uint32_t handle,
 }
 static void srv_read_handler(void *reg,const void *peer,uint32_t handle,
                              uint32_t arg) {
- (void)arg;State *s=ble_state();srv_note_evt(s,3);srv_note_reg(s,reg);
+ State *s=ble_state();srv_note_evt(s,3);srv_note_reg(s,reg);
  srv_record_peer(s,peer);
  uint32_t v=load(&s->srv.conn_state_read);
  save(&s->srv.conn_state_read,(v&0xffu)|(((v>>8)+1&0xffu)<<8));
  uint32_t d=load(&s->srv.diag2);
  save(&s->srv.diag2,(d&0xffffffu)|((handle&0xffu)<<24));
+ /* beta.26: TX (offset 1) read = mailbox poll. The stock
+    handler-backed read contract (gatts submsg 3) is that the
+    handler replies itself via send_response(peer, key, data,
+    len); arg is the request key word. CCCD (offset 2) reads
+    stay stack-internal (read-back 01 proven) and are NOT
+    answered here. Runs in the socket task like the stock
+    handler; bounded copy, no malloc of our own. */
+ if(handle==1 && peer) {
+  uint8_t buf[36];uint32_t n=load(&s->mailbox.len);
+  if(n>32)n=32;
+  buf[0]='B';buf[1]='M';
+  buf[2]=(uint8_t)load(&s->mailbox.seq);buf[3]=(uint8_t)n;
+  if(n)copy(buf+4,s->mailbox.data,n);
+  int rc=send_response(peer,arg,buf,4+n);
+  save(&s->mailbox.resp_rc,(uint32_t)rc);
+  __atomic_fetch_add(&s->mailbox.resp_count,1,__ATOMIC_RELEASE);
+ }
 }
 static void srv_conn_handler(void *reg,const void *peer) {
  State *s=ble_state();srv_note_evt(s,1);srv_note_reg(s,reg);
@@ -466,6 +508,13 @@ static int srv_alloc(State *s) {
  el[56+0x20]=0x03;el[56+0x21]=0;
  srv_elem(el+112,2,2,CCCD_UUID,4,0);
  el[0x24]=1;el[112+0x24]=1; /* test17: service+CCCD flag=1 */
+ /* beta.12: CCCD permissions +0x20 were 0 (test18 left them;
+    phone subscribe worked stack-internally). The band client
+    now writes the CCCD directly and reads it back to verify
+    the subscription (beta.11 one-way notify); give the CCCD
+    the same read|write permission bits TX needed in test18
+    so ATT does not drop those accesses before gatts. */
+ el[112+0x20]=0x03;el[112+0x21]=0;
  { uint32_t rd=(uint32_t)(uintptr_t)srv_read_handler;
    uint32_t wr=(uint32_t)(uintptr_t)srv_write_handler;
    uint32_t vl=12,vp=(uint32_t)(uintptr_t)val;
@@ -930,6 +979,19 @@ static int srv_adv_stock(State *s) {
    The params byte is restored after the call so a later A'' rerun
    is a true type-0 rerun. */
 static int srv_adv_type5(State *s) {
+ /* beta.11 re-advertise: after a peer disconnects the old
+    advertiser may be dead in bluetoothd while adv_running
+    still reads 1, so the broadcast band never becomes
+    connectable again (无法接受好友). Stop the stale
+    advertiser and start a fresh one on the SAME registration
+    (no duplicate service). Only reached from Lua after a
+    disconnect event, never while a link is up. */
+ if(load(&s->srv.adv_running) && load(&s->srv.step)==4) {
+  if(load(&s->srv.adv_ptr))
+   ipc68_stop(s->instance,(void *)load(&s->srv.adv_ptr));
+  save(&s->srv.adv_running,0);save(&s->srv.adv_ptr,0);
+  save(&s->srv.step,3);
+ }
  if(load(&s->srv.adv_running))return -16;
  if(load(&s->srv.step)!=3)return -22;
  uint8_t *pm=(uint8_t *)s->srv.params;
@@ -1004,6 +1066,14 @@ static int srv_notify_data(State *s) {
  void *obj=(void *)load(&s->srv.reg_obj);
  if(!obj)return -5;
  if(!s->length || s->length>32)return -22;
+ /* beta.26: mailbox first, notify second. Even when the peer
+    is not yet recorded or the notify dispatch on the client
+    never fires (PAIR-T), the frame stays pullable by a client
+    read of TX h62. Seq bumps per frame so the poller can
+    dedupe; chat-layer seq/dedupe handles replays. */
+ zero(s->mailbox.data,32);copy(s->mailbox.data,s->data,s->length);
+ save(&s->mailbox.len,s->length);
+ __atomic_fetch_add(&s->mailbox.seq,1,__ATOMIC_RELEASE);
  uint32_t p0=load(&s->srv.rx_peer0),p1=load(&s->srv.rx_peer1);
  if(!p0 && !p1)return -31;
  uint8_t peer[6];
@@ -1198,12 +1268,192 @@ static int app_inject(State *s) {
  save(&s->app.patch,1);save(&s->app.state,2);
  return 0;
 }
+/* beta.23 op 39 "register system widget" (route C, RAM only).
+   beta.16 reboot root cause (found 2026-12-18 by disassembly):
+   quickapp_register_app builds the app descriptor on its stack
+   with +0x34 = 0x0c2e922d, a log-and-return-1 callback, and
+   register_pages copies the whole 0x40 descriptor into the app
+   object. But app+0x34 is the framework's widgets header slot
+   {u16 count, hashmap, desc*...} (stock apps carry 0 there;
+   unregister reads its count). beta.16 called register_widgets
+   (table+0x34, file 0x3d1e2c) with that callback still in the
+   slot, so the firmware took the append path and realloc()ed a
+   flash function pointer -> reboot. Fix: before registering,
+   if app+0x34 holds a flash-range callback, clear it to 0 so
+   register_widgets takes the fresh-alloc path exactly like a
+   stock app; if it already holds a plausible heap header that
+   contains our widget_id, registration is already done
+   (idempotent); anything else is refused (-49) untouched.
+   Descriptor shape mirrors stock media (file 0x71f6e4):
+   type=3, style=0x12, app_id, widget_id=app_id<<16|1,
+   sub_count=1, sub_id array, create/destroy/event/noop,
+   get_name, get_preview. Create runs the Lua friend-list page
+   /data/bandchat/widget.lua with the same lua_page machinery
+   as app_on_create; tapping a friend writes widget.txt and
+   the app shell jumps into that chat on open. No file layout
+   is touched: home.db and apps.json are never written, RAM
+   registration vanishes on reboot, re-running the installer
+   (which re-registers after inject) restores it. Stage
+   markers W1/W2/W3 land in boot.log. */
+static int widget_noop(void *a,void *b,void *c) {
+ (void)a;(void)b;(void)c;return 0;
+}
+static const char *widget_name(void *sub) {
+ (void)sub;return "\xe7\x8e\xaf\xe8\x81\x8a"; /* 环聊 */
+}
+static const char *widget_preview(void *sub) {
+ (void)sub;return "/resource/app/media/widget_dark21.bin";
+}
+static int widget_create(void *a,void *parent,void *sub) {
+ (void)a;(void)sub;
+ boot_mark("W4 widget-create\n",17);
+ uint32_t ctx[4]={0,0,0,0};
+ void *obj=lua_page_obj(parent);
+ if(!obj)return 0;
+ lua_page_init(obj);
+ lua_page_prepare(obj);
+ lua_page_size(obj,212,520);
+ ctx[0]=(uint32_t)(uintptr_t)obj;
+ ctx[1]=0x0c2bbcf5u;
+ ctx[2]=0x0c2b9019u;
+ uint32_t lua_state=0;
+ copy(&lua_state,(const void *)0x200a2a98u,4);
+ void *ret=miwear_lua_run((void *)(uintptr_t)lua_state,
+  "/data/bandchat/widget.lua",ctx);
+ boot_mark("W5 widget-lua-returned\n",23);
+ return (int)(uintptr_t)ret;
+}
+static int widget_register(State *s) {
+ if(load(&s->widget.state))return 0;
+ uint32_t id=load(&s->app.id);
+ if(!load(&s->app.state) || !id || id>0x0fff)return -45;
+ uint32_t app=(uint32_t)(uintptr_t)app_lookup(id);
+ if(!app_plausible(app))return -46;
+ uint32_t fn=0;
+ copy(&fn,(const void *)(APP_FRAMEWORK_TABLE+0x34),4);
+ if(!(fn&1) || fn<0x0c0a0000u || fn>=0x0c820000u)return -47;
+ boot_mark("W1 widget-lookup\n",17);
+ /* The beta.16 crash slot: clear a flash callback, keep a
+    real header, refuse anything unknown. */
+ uint32_t slot=0;
+ copy(&slot,(const void *)(app+0x34),4);
+ save(&s->widget.desc,slot);
+ if(slot && (slot&1) && slot>=0x0c0a0000u && slot<0x0c820000u) {
+  uint32_t zero=0;
+  copy((void *)(app+0x34),&zero,4);
+  boot_mark("W2 widget-slot-cleared\n",23);
+ } else if(slot) {
+  if(!app_plausible(slot))return -49;
+  uint16_t count=0;
+  copy(&count,(const void *)slot,2);
+  if(count>64)return -49;
+  for(int i=0;i<count;i++) {
+   uint32_t d=0,wid=0;
+   copy(&d,(const void *)(slot+8+i*4),4);
+   if(app_plausible(d))copy(&wid,(const void *)(d+4),4);
+   if(wid==((id<<16)|1u)) {
+    save(&s->widget.rc,0);save(&s->widget.state,1);
+    save(&s->widget.desc,d);
+    return 0;
+   }
+  }
+ }
+ uint8_t *desc=zalloc(0x38);
+ uint32_t *sub=zalloc(4);
+ uint8_t *stub=zalloc(0x10);
+ uint8_t *pkg=zalloc(18);
+ if(!desc || !sub || !stub || !pkg)return -12;
+ copy(pkg,"com.bandchat.chat",18);
+ *(uint32_t *)(stub+8)=(uint32_t)(uintptr_t)pkg;
+ uint32_t *d=(uint32_t *)desc;
+ d[0]=3u|(0x12u<<8)|(id<<16);       /* type=3, style, app_id */
+ d[1]=(id<<16)|1u;                  /* widget_id */
+ d[3]=1;                            /* sub_count */
+ d[4]=(uint32_t)(uintptr_t)sub;     /* sub_id array (zeroed) */
+ d[6]=(uint32_t)(uintptr_t)widget_create;
+ d[7]=(uint32_t)(uintptr_t)widget_noop;
+ d[8]=(uint32_t)(uintptr_t)widget_noop;
+ d[9]=(uint32_t)(uintptr_t)widget_noop;
+ d[10]=(uint32_t)(uintptr_t)widget_name;
+ d[11]=(uint32_t)(uintptr_t)widget_preview;
+ uint16_t total_before=0;
+ copy(&total_before,(const void *)(APP_FRAMEWORK_TABLE+0x0e),2);
+ uint32_t desc_ptr=(uint32_t)(uintptr_t)desc;
+ clean_d();barrier();
+ ((void (*)(void *,uint32_t *,uint32_t))(uintptr_t)fn)(stub,&desc_ptr,1);
+ boot_mark("W3 widget-registered\n",21);
+ uint16_t total_after=0;
+ copy(&total_after,(const void *)(APP_FRAMEWORK_TABLE+0x0e),2);
+ save(&s->widget.total,total_after);
+ save(&s->widget.desc,desc_ptr);
+ uint32_t header=0,last=0;uint16_t count=0;
+ copy(&header,(const void *)(app+0x34),4);
+ if(app_plausible(header)) {
+  copy(&count,(const void *)header,2);
+  if(count)copy(&last,(const void *)(header+8+(count-1)*4),4);
+ }
+ if(total_after!=total_before+1 || last!=desc_ptr) {
+  save(&s->widget.rc,(uint32_t)-48);return -48;
+ }
+ save(&s->widget.rc,0);save(&s->widget.state,1);
+ return 0;
+}
+/* beta.33 op 40 "launch app from widget", queued: the tile
+   friend tap writes widget.txt, then the widget Lua posts
+   op40 through the mw shared-memory channel. beta.32 called
+   navigate_app synchronously on this worker while the tile
+   Lua click handler was still blocked on the UI thread
+   polling the ack (up to 40 os.execute mw spawns) -- the
+   band rebooted on tap (hardware 2026-12-19 01:28 CST).
+   Page transition racing a live tile click handler / a
+   blocked UI thread is the prime suspect; navigate_app's
+   own dispatch (vtable+0x18) has unknown thread affinity,
+   and every stock caller runs on the UI thread. So op40
+   now only queues: the worker counts down ~700 ms of
+   100 ms ticks (the widget Lua also defers its post by a
+   250 ms one-shot timer and no longer polls the ack), then
+   calls navigate_app exactly like a launcher icon
+   short-press (zeroed 0x2c action, +6 id, +8 priority 1,
+   no animation pairs, no param pointer) with the UI idle
+   and the click handler long returned. navigate_app
+   pre-checks the id and abandons cleanly when the page is
+   gone. boot.log: W6 queued, W7 navigate, W8 returned;
+   rc lands in app.desc34. If this still reboots, W7
+   without W8 proves the dispatch itself cannot run off
+   the UI thread and the next step is a UI-thread timer
+   hook or degrade to widget.txt + hint. The countdown is
+   a worker-local (the staged PIC image allows no BSS):
+   app_launch validates and queues, the worker loop counts
+   down and fires launch_fire. */
+static int app_launch(State *s) {
+ uint32_t id=load(&s->app.id);
+ if(!load(&s->app.state) || !id || id>0x0fff)return -45;
+ boot_mark("W6 launch-queued\n",17);
+ return 0;
+}
+static void launch_fire(State *s) {
+ uint32_t id=load(&s->app.id);
+ if(!load(&s->app.state) || !id || id>0x0fff) {
+  save(&s->app.desc34,(uint32_t)-45);return;
+ }
+ uint32_t action[11]={0,0,0,0,0,0,0,0,0,0,0};
+ *(uint16_t *)((uint8_t *)action+6)=(uint16_t)id;
+ action[2]=1;
+ boot_mark("W7 launch-navigate\n",19);
+ int rc=navigate_app(action);
+ save(&s->app.desc34,(uint32_t)rc);
+ boot_mark("W8 launch-returned\n",19);
+}
 static int command(State *s,uint32_t op) {
  if(op==1) { /* Attach only after the previous link and scan have finished. */
   if(load(&s->connected)||load(&s->scanning))return -16;
   save(&s->closing,0);__atomic_fetch_add(&s->generation,1,__ATOMIC_RELEASE);return 0;
  }
  if(op==10) {save(&s->closing,1);return s->control_armed?0:close_link(s);}
+ /* beta.31: widget launch must work while the app is closed
+    (closing may be set by the silence watchdog); it touches
+    no BLE state, so it bypasses the closing gate. */
+ if(op==40)return app_launch(s);
  if(load(&s->closing))return -125;
  /* P2b server test ops: no client connection is needed. */
  if(op==20)return server_start(s);
@@ -1257,6 +1507,7 @@ static int command(State *s,uint32_t op) {
  if(op==36)return srv_notify(s);
  if(op==37)return srv_notify_data(s);
  if(op==38)return app_inject(s);
+ if(op==39)return widget_register(s);
  if(op==2) {
   if(load(&s->scanning)||load(&s->connected))return -16;
   /* mode=1, legacy=true, active=true, PHY selector=0. Filter disabled. */
@@ -1273,7 +1524,15 @@ static int command(State *s,uint32_t op) {
   if(rc)save(&s->connected,0);return rc;
  }
  if(load(&s->connected)!=2)return -107;
- if(op==5)return discover(s->client,0);
+ if(op==5) {
+  /* beta.11: 20-byte data = uuid20 -> discover only that
+     service (docs/abi.md: discover(client, uuid20* or NULL)).
+     Full discovery walks every stock service and the link
+     died mid-walk on hardware (DISC-107/-110); a targeted
+     discover is one ATT exchange. No data = full, as before. */
+  if(s->length==20)return discover(s->client,s->data);
+  return discover(s->client,0);
+ }
  if(op==6) {uint8_t attr[32]={0};int rc=get_attribute(s->client,(uint16_t)s->a,attr);event(11,rc,s->a,0,attr,32);return rc;}
  if(op==7)return read_request(s->client,(uint16_t)s->a);
  if(op==8) {if(s->control_count || load(&s->control_waiting))return -16;if(!s->length || s->length>LIMIT)return -22;return write_request(s->client,(uint16_t)s->a,s->data,(uint16_t)s->length);}
@@ -1297,6 +1556,7 @@ static int worker(int argc,char **argv) {
  if(rc) {save(&s->error,(uint32_t)rc);save(&s->status,2);return 0;}
  save(&s->status,1);
  uint32_t beat=load(&s->heartbeat),silent=0,scan_ticks=0,connect_ticks=0;
+ uint32_t launch_countdown=0;
  for(;;) {
   uint32_t background=load(&s->ui_suspended);
   uint32_t now=load(&s->heartbeat);
@@ -1320,18 +1580,25 @@ static int worker(int argc,char **argv) {
   }
   uint32_t req=load(&s->request);
   if(req!=load(&s->ack)) {
-   int r=command(s,load(&s->command));save(&s->ack_error,(uint32_t)r);
+   uint32_t op=load(&s->command);
+   int r=command(s,op);save(&s->ack_error,(uint32_t)r);
+   /* beta.33: op40 queued ok -> navigate after countdown. */
+   if(op==40 && r==0)launch_countdown=8;
    save(&s->ack_generation,load(&s->generation));save(&s->ack,req);
   }
   if(load(&s->scanning)==2) {if(background || ++scan_ticks>=100)stop_scan(s);}else scan_ticks=0;
   if(load(&s->connected)==1) {if(++connect_ticks>=150)save(&s->closing,1);}else connect_ticks=0;
   control_tick(s);
+  /* beta.33: queued widget launch counts down here so
+     navigate_app runs ~700 ms after the tile tap, UI idle. */
+  if(launch_countdown && --launch_countdown==0)launch_fire(s);
   /* BLE socket callbacks have their own thread. An established sleeping link
      needs no Lua heartbeat and no 10 Hz management polling. Keep fast polling
      during scan/connection teardown and pending commands. */
   uint32_t idle=(background || serving) && (!load(&s->closing) || serving) && !load(&s->scanning) &&
                 load(&s->connected)!=1 && load(&s->connected)!=3 &&
-                load(&s->request)==load(&s->ack) && !s->control_count && !load(&s->control_waiting);
+                load(&s->request)==load(&s->ack) && !s->control_count && !load(&s->control_waiting) &&
+                !launch_countdown;
   delay_us(idle?1000000:100000);
  }
 }

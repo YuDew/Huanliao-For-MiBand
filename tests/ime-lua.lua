@@ -166,4 +166,22 @@ end
 check(Ime.assoc('你')[1] == '好', 'assoc 你 -> 好')
 check(#Ime.assoc('') == 0, 'assoc empty -> empty')
 
+-- beta.19: 123 number mode commits literal digits.
+do
+  local st = Ime.new()
+  check(st:toggle_num() == 'num', 'toggle_num to num')
+  type_py(st, '1209')
+  check(st.text == '1209' and st.composing == '', 'num digits literal')
+  check(st:backspace() == true and st.text == '120', 'num backspace')
+  check(st:toggle_num() == 'py', 'toggle_num back to py')
+  st:toggle()
+  check(st:toggle_num() == 'num', 'en -> num')
+  st:key('7')
+  check(st.text == '1207', 'num digit after en')
+  check(st:toggle_num() == 'en', 'num returns to en')
+  check(st:toggle() == 'py', 'en -> py')
+  st:toggle_num(); st:key('x')
+  check(st.text == '1207', 'num ignores letters')
+end
+
 print('ime-lua: ' .. tests .. ' checks passed')

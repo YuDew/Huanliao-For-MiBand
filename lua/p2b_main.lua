@@ -237,14 +237,68 @@ local Ime=Ime or _G.Ime or {new=function()
  return st
 end}
 local width,height=lvgl.HOR_RES(),lvgl.VER_RES()
-local C={bg=0x101416,card=0x20282b,text=0xf3f3eb,muted=0xa1b0ad,accent=0xafd6bf,dark=0x12241a,stop=0xa54f4e,wxbg=0xededed,wxbar=0xf7f7f7,wxtext=0x191919,wxmuted=0x888888,wxgreen=0x95ec69,wxprimary=0x07c160,wxwhite=0xffffff,wxred=0xfa5151}
-local root=lvgl.Object(nil,{w=width,h=height,bg_color=C.bg,bg_opa=lvgl.OPA(100),border_width=0,pad_all=0})
--- Font objects are cached by size: creating one per label per
--- render leaked LVGL objects and cost time on every repaint.
+-- beta.17: quality-first UI rewrite on a fixed grid
+-- (stock sleep-page header, no overlap by construction,
+-- friend tap enters chat, widget probe removed, raw-touch
+-- right-swipe back). beta.16 audit/dedup; beta.15 rewrite: the whole presentation layer (design
+-- tokens, components, every page) is rewritten to the stock
+-- HyperOS look, using the system timer / hour-picker / book
+-- search screens as reference (layout, colour, type scale,
+-- corner radii only; no stock assets or code copied).
+-- Firmware evidence: 212x520 capsule geometry (end-cap radius
+-- 106, centres y=106/414), MiSans family with
+-- Demibold>Medium>Regular fallback. Colours are matched from
+-- the reference photos; the firmware carries no readable
+-- colour constants for the stock UI.
+-- Logic boundary: connection path (beta.11/13 direct known
+-- handles), protocol, friends/history/session formats and the
+-- native payload are untouched; pages only call the same
+-- logic entry points with the same visible texts.
+local DS={
+ bg=0x000000,        -- stock black ground
+ card=0x2b2f4a,      -- blue-purple list card
+ card_press=0x3a4066,
+ input=0x1a1d33,     -- recessed input / candidate bar
+ accent=0x0b84ff,    -- stock primary blue capsule
+ accent_press=0x0968cc,
+ text=0xffffff,
+ muted=0x9aa3c7,     -- secondary text on black/card
+ faint=0x6b7299,
+ danger=0xfa5151,
+ stop=0x8e2f3c,
+ disabled=0x23263d,
+ radius_card=24,     -- big list card (not full capsule)
+ radius_row=20,
+ margin=16,
+ -- beta.17 layout grid (212x520, stock sleep/timer pages):
+ -- time y14, title y42, subtitle y80, content 108..436,
+ -- home + capsule y424..488 (beta.29 alarm-page size);
+ -- no bottom tab bar (beta.18).
+ content_top=108, content_bottom=436,
+}
+-- Legacy alias: logic-adjacent code still reads C.* colours.
+local C={bg=DS.bg,card=DS.card,text=DS.text,muted=DS.muted,
+ accent=DS.accent,dark=DS.text,stop=DS.stop,wxbg=DS.bg,
+ wxbar=DS.input,wxtext=DS.text,wxmuted=DS.muted,
+ wxgreen=DS.accent,wxprimary=DS.accent,wxwhite=DS.card,
+ wxred=DS.danger}
+local root=lvgl.Object(nil,{w=width,h=height,bg_color=DS.bg,bg_opa=lvgl.OPA(100),border_width=0,pad_all=0})
+-- Font objects cached by size+weight: creating one per label
+-- per render leaked LVGL objects. Stock UI sets titles and
+-- big numerals in MiSans-Demibold; fall back to Regular if a
+-- weight name is unavailable so the page can never black out.
 local font_cache={}
-local function font(size)
- local f=font_cache[size]
- if not f then f=lvgl.Font('MiSans-Regular',size);font_cache[size]=f end
+local function font(size,weight)
+ local key=size..(weight or '')
+ local f=font_cache[key]
+ if not f then
+  if weight then
+   local ok,v=pcall(lvgl.Font,'MiSans-'..weight,size)
+   if ok and v then f=v end
+  end
+  if not f then f=lvgl.Font('MiSans-Regular',size) end
+  font_cache[key]=f
+ end
  return f
 end
 root:clear_flag(lvgl.FLAG.SCROLLABLE)
@@ -289,10 +343,10 @@ local STOCK_OPAQUE=0x200900d4
 -- show elapsed seconds with one decimal (CRASH4 §6.1 two-tap
 -- protocol: ~0.5 s and >=3 s after the broadcast tap).
 local app={page=BANDCHAT_APP_MODE and 'conv' or 'home',phase='idle',step=0,lines={},srv=nil,last_rc=nil,attached=false,work=nil,deadline=0,bttool_log_first=nil,boot_sram_opaque=nil,log_view=nil,ticks=0,adv_ticks=nil,alive_count=0,alive_elapsed=nil,alive_first_bit=nil,role=nil,client_pending=nil,unread=0,seen_hist=0,inject_code=nil,install_files=nil,pending_inject=false,
- friends={},session={},stage_code='S0',prev_stage=nil,restore_silent=false,restore_notice=nil,pair_code=nil,pair_input='',pair_target=nil,auto=false,auto_client=false,known_friend=nil,ime=nil,edit_target='chat',group_mode=false,group_members={},restored=false,phone_mode=false}
-local render,protect,go
+ friends={},session={},stage_code='S0',prev_stage=nil,restore_silent=false,restore_notice=nil,pair_code=nil,pair_input='',pair_target=nil,auto=false,auto_client=false,known_friend=nil,ime=nil,edit_target='chat',group_mode=false,group_members={},restored=false,phone_mode=false,role_notice=nil,pair_tries=0,pair_deadline=0}
+local render,protect,go,go_back
 local server_chat,client_chat,chat_ep -- test20, defined with chat wiring below
-local save_session,save_friends,remember_friend,auto_advance,chat_hello_once,boot_phone -- test24, below
+local save_session,save_friends,remember_friend,auto_advance,chat_hello_once -- test24, below
 local read_app -- test22: forward decl; finish_step (above) reads inject diag
 local adapter={}
 -- test9d: adapter.run/remove/write are the transport's io channel
@@ -306,6 +360,14 @@ function adapter.run(cmd)local r=os.execute(cmd);return r==true or r==0 end
 function adapter.read(path)local f=io.open(path,'rb');if not f then return nil end;local d=f:read(16385) or '';f:close();return d end
 function adapter.remove(path)return os.remove(path)end
 function adapter.write(path,data)local f=io.open(path,'wb');if not f then return false end;local r=f:write(data);local c=f:close();return r~=nil and c~=nil end
+-- beta.20: user-data writes go tmp+rename so a reboot mid-write
+-- cannot truncate history/friends/session; fall back to direct.
+function adapter.write_atomic(path,data)
+ local tmp=path..'.tmp'
+ if adapter.write(tmp,data) and os.rename and os.rename(tmp,path) then return true end
+ if os.remove then pcall(os.remove,tmp) end
+ return adapter.write(path,data)
+end
 -- test23 boot.log stage markers (see bridge.c boot_mark):
 -- installer captures the previous log for display, then
 -- truncates to I1 at install; shell appends S1 (first line,
@@ -313,7 +375,9 @@ function adapter.write(path,data)local f=io.open(path,'wb');if not f then return
 local function boot_mark(line)
  if RELEASE then return end
  local ok,f=pcall(io.open,'/data/bandchat/boot.log','ab')
- if ok and f then pcall(function()f:write(line,'\n');f:close()end) end
+ if ok and f then pcall(function()
+  if (f:seek('end') or 0)>16384 then f:close();f=io.open('/data/bandchat/boot.log','wb') end
+  if f then f:write(line,'\n');f:close() end end) end
 end
 local function boot_last()
  local raw=adapter.read('/data/bandchat/boot.log')
@@ -368,22 +432,47 @@ local function recover_to_conv()
  if app.session then app.session.role=nil end
  if save_session then pcall(save_session) end
  set_stage('R9')
- if app.page=='conv' or app.page=='problem' or app.page=='running'
-   or app.page=='chat' or app.page=='client' or app.page=='steps' then
+ -- beta.21: never yank the user out of an open chat page;
+ -- recovery only re-homes transient chain pages.
+ if app.page=='problem' or app.page=='running'
+   or app.page=='client' or app.page=='steps' then
   app.page='conv'
  end
+ if app.page=='chat' then app.role_notice='已自动恢复 CHAT-R9' end
  if render then render() end
 end
+-- beta.16 dedup: one UTF-8 char splitter for every truncation.
+local function utf8_chars(value)
+ local chars={}
+ for ch in tostring(value or ''):gmatch('[\1-\127\194-\244][\128-\191]*')do
+  chars[#chars+1]=ch end
+ return chars
+end
 local function short(value,n)
- local chars={};for ch in tostring(value or ''):gmatch('[\1-\127\194-\244][\128-\191]*')do chars[#chars+1]=ch end
+ local chars=utf8_chars(value)
  if #chars<=n then return table.concat(chars)end
  return table.concat(chars,'',1,n-1)..'…'
+end
+-- beta.17 width-aware truncation: CJK glyphs are ~1em wide,
+-- ASCII ~0.55em. Char-count truncation cut 'BandChat test25'
+-- and friend rows that actually fit.
+local function fit_text(value,max_w,size)
+ local chars=utf8_chars(value);local w=0;local out={}
+ for i,ch in ipairs(chars) do
+  local cw=(#ch>1) and size or size*0.55
+  if w+cw>max_w then
+   if i>1 then out[#out]=nil end
+   return table.concat(out)..'…'
+  end
+  w=w+cw;out[#out+1]=ch
+ end
+ return value
 end
 -- test9b: split a string into two UTF-8-safe chunks (n1, then n2
 -- chars) for the problem page's two 24-char lines. Empty string when
 -- the input runs out — never nil, never a half character.
 local function split_chars(s,n1,n2)
- local chars={};for ch in tostring(s or ''):gmatch('[\1-\127\194-\244][\128-\191]*')do chars[#chars+1]=ch end
+ local chars=utf8_chars(s)
  local function join(a,b)if a>b then return '' end;return table.concat(chars,'',a,math.min(b,#chars))end
  return join(1,n1),join(n1+1,n1+n2)
 end
@@ -391,7 +480,7 @@ end
 -- split_chars). Used to keep a long error message's informative tail
 -- inside the problem page's 48-char window.
 local function tail_chars(s,n)
- local chars={};for ch in tostring(s or ''):gmatch('[\1-\127\194-\244][\128-\191]*')do chars[#chars+1]=ch end
+ local chars=utf8_chars(s)
  if #chars<=n then return table.concat(chars)end
  return table.concat(chars,'',#chars-n+1,#chars)
 end
@@ -440,131 +529,418 @@ local function open_log_page()
  go('log');render()
 end
 local function s32(v)if v>=0x80000000 then return v-0x100000000 end;return v end
-local labels,buttons={},{}
-for i=1,8 do labels[i]=lvgl.Label(root,{text='',w=width-24,h=30,text_color=C.text})end
--- test24 top time: centred inside the top arc on installer +
--- app pages. place() clamps x/w to the capsule inset, so at
--- y=14 the label is narrowed to the arc-safe chord and the
--- centred HH:MM is never clipped by the curved top edge.
-local time_label=lvgl.Label(root,{text='',w=120,h=28,text_color=C.text})
--- Installer progress bar (release-2): track + fill, shown only
--- on the installing page.
-local prog_track=lvgl.Object(root,{w=width-48,h=14,bg_color=C.card,bg_opa=lvgl.OPA(100),border_width=0,pad_all=0,radius=7})
-prog_track:clear_flag(lvgl.FLAG.SCROLLABLE)
-local prog_fill=lvgl.Object(root,{w=8,h=14,bg_color=C.accent,bg_opa=lvgl.OPA(100),border_width=0,pad_all=0,radius=7})
-prog_fill:clear_flag(lvgl.FLAG.SCROLLABLE)
--- test24 keypad pool: IME letters/candidates, pairing-code
--- digits, small page actions. Same object+child-label shape
--- as buttons so host click-by-text works identically.
-local keys={}
+-- beta.15 component pools. Everything is created once and
+-- repositioned per page (no per-render allocation): 12 text
+-- labels, 6 capsule/card buttons, 40 round keys, 4 chat
+-- bubbles, 3 background panels, progress track/fill.
+local labels,buttons,keys,panels={},{},{},{}
+-- beta.21: decorative objects must never eat taps. On hardware
+-- tapping a friend NAME did nothing (beta.16/17/19): the card's
+-- child text label covers most of the card, and a clickable
+-- child with no EVENT_BUBBLE swallows CLICKED before the card
+-- sees it (host tests fired the parent handler directly, so
+-- they false-passed). Clear CLICKABLE on every label, panel,
+-- bar and bubble; only button/key objects take taps.
+local function no_click(o)
+ if lvgl.FLAG.CLICKABLE then o:clear_flag(lvgl.FLAG.CLICKABLE) end
+ return o
+end
+-- beta.16 z-order fix: background panels are created FIRST so
+-- labels/buttons created later render above them. beta.15
+-- created panels after labels, so the add-page pairing code
+-- and the whole client-page status card were covered by the
+-- blank blue panel (hardware photo 2026-12-18).
+for i=1,3 do
+ local p=lvgl.Object(root,{w=width-32,h=56,bg_color=DS.input,bg_opa=lvgl.OPA(100),border_width=0,pad_all=0,radius=DS.radius_card})
+ p:clear_flag(lvgl.FLAG.SCROLLABLE);no_click(p);panels[i]=p
+end
+for i=1,12 do labels[i]=no_click(lvgl.Label(root,{text='',w=width-24,h=30,text_color=DS.text}))end
+-- beta.17 stock header clock: one centred small time label
+-- above the title, exactly like the stock sleep page
+-- (user photo 2026-12-18). The beta.16 five glyphs spread
+-- along the arc read as scattered digits on hardware.
+local time_label=no_click(lvgl.Label(root,{text='',w=120,h=24,text_color=DS.text}))
+local prog_track=lvgl.Object(root,{w=width-48,h=12,bg_color=DS.card,bg_opa=lvgl.OPA(100),border_width=0,pad_all=0,radius=6})
+prog_track:clear_flag(lvgl.FLAG.SCROLLABLE);no_click(prog_track)
+local prog_fill=lvgl.Object(root,{w=8,h=12,bg_color=DS.accent,bg_opa=lvgl.OPA(100),border_width=0,pad_all=0,radius=6})
+prog_fill:clear_flag(lvgl.FLAG.SCROLLABLE);no_click(prog_fill)
+-- Press feedback like the stock UI: instant pressed colour,
+-- restored on release/lost. Guarded: host mocks may not
+-- expose PRESSED/RELEASED.
+-- beta.17 right-swipe back, implemented from raw touch
+-- points (PRESSED/RELEASED + indev get_point, the binding
+-- proven in lua/main.lua): the firmware GESTURE event never
+-- reached Lua on hardware and the system gesture exited the
+-- whole app. Every pressable + root tracks the swipe; a
+-- consumed swipe suppresses the CLICKED that follows it.
+-- beta.28: chat history scrolls pixel-smooth, follow-finger
+-- with inertia. app.chat_scroll is now a PIXEL offset from
+-- the latest message (0 = pinned to newest), not a message
+-- count; PRESSING drags it 1:1 and release flings it with
+-- a decaying velocity on a short 33 ms timer that pauses
+-- itself when settled (no idle cost). Vertical must dominate
+-- horizontal so right-swipe back still wins.
+local swipe={x=nil,y=nil,last_y=nil,total_dy=0,vel=0,
+ dragging=false,consumed=false,consumed_tick=-99}
+local fling_timer,fling_vel= nil,0
+local function chat_scroll_max()
+ local hist=(chat_ep and chat_ep.history) or {}
+ -- viewport 104..398 (294px), pitch 48, bubble 42
+ return math.max(0,#hist*48-6-294)
+end
+local function clamp_scroll()
+ app.chat_scroll=math.max(0,math.min(app.chat_scroll or 0,
+  chat_scroll_max()))
+end
+local function fling_stop()
+ fling_vel=0
+ if fling_timer then pcall(function()fling_timer:pause()end) end
+end
+local function fling_tick()
+ if app.page~='chat' or math.abs(fling_vel)<0.6 then
+  fling_stop();return end
+ app.chat_scroll=(app.chat_scroll or 0)+fling_vel
+ local before=app.chat_scroll;clamp_scroll()
+ fling_vel=fling_vel*0.92
+ if app.chat_scroll~=before then fling_stop() end
+ if render then render() end
+end
+local function fling_start(v)
+ fling_vel=math.max(-30,math.min(30,v))
+ if math.abs(fling_vel)<2 then fling_vel=0;return end
+ if not fling_timer then
+  local ok,t=pcall(function()
+   return lvgl.Timer{period=33,repeat_count=-1,cb=fling_tick} end)
+  if ok then fling_timer=t end
+ end
+ if fling_timer then pcall(function()fling_timer:resume()end)
+ else fling_vel=0 end
+end
+-- beta.19: right-swipe on the HOME page must exit the app.
+-- beta.17 cleared GESTURE_BUBBLE everywhere, so the system
+-- gesture never fired and home could not exit (hardware
+-- 2026-12-18). Bubble is now page-dependent (set in
+-- render): home lets the system gesture exit the app,
+-- sub-pages keep it cleared and raw-touch pops one level.
+local function set_gesture_bubble()
+ if not lvgl.FLAG.GESTURE_BUBBLE then return end
+ local home=(BANDCHAT_APP_MODE and app.page=='conv')
+   or (not BANDCHAT_APP_MODE and app.page=='home')
+ local function apply(o)
+  if home then o:add_flag(lvgl.FLAG.GESTURE_BUBBLE)
+  else o:clear_flag(lvgl.FLAG.GESTURE_BUBBLE) end
+ end
+ apply(root)
+ for _,b in ipairs(keys) do apply(b.object) end
+ for _,b in ipairs(buttons) do apply(b.object) end
+end
+local function swipe_point()
+ if not (lvgl.indev and lvgl.indev.get_act) then return nil end
+ local ok,x,y=pcall(function()
+  local dev=lvgl.indev.get_act()
+  if dev and dev.get_point then return dev:get_point() end
+ end)
+ if ok and type(x)=='number' and type(y)=='number' then return x,y end
+ return nil
+end
+local function swipe_begin()
+ local x,y=swipe_point()
+ swipe.x,swipe.y,swipe.last_y=x,y,y
+ swipe.total_dy,swipe.vel,swipe.dragging=0,0,false
+ swipe.consumed=false;fling_stop()
+end
+local function swipe_pressing()
+ if app.page~='chat' or not swipe.x then return end
+ local x,y=swipe_point();if not x then return end
+ local dx,dy=x-swipe.x,y-swipe.y
+ if not swipe.dragging then
+  if math.abs(dy)>=10 and math.abs(dy)>math.abs(dx) then
+   swipe.dragging=true
+  else return end
+ end
+ local step=y-(swipe.last_y or y)
+ swipe.last_y=y;swipe.total_dy=dy
+ -- drag down = older history (offset grows), 1:1 pixels
+ app.chat_scroll=(app.chat_scroll or 0)+step;clamp_scroll()
+ swipe.vel=step
+ swipe.consumed=true;swipe.consumed_tick=app.ticks or 0
+ if render then render() end
+end
+local function swipe_end()
+ local x,y=swipe_point()
+ if swipe.x and x and y then
+  local dx,dy=x-swipe.x,y-swipe.y
+  if app.page=='chat' and swipe.dragging then
+   -- final segment + inertia fling
+   local step=y-(swipe.last_y or y)
+   app.chat_scroll=(app.chat_scroll or 0)+step;clamp_scroll()
+   swipe.consumed=true;swipe.consumed_tick=app.ticks or 0
+   fling_start((swipe.vel or 0)*1.4)
+   if render then render() end
+  elseif app.page=='chat' and math.abs(dy)>=48
+    and math.abs(dy)>math.abs(dx) then
+   -- No PRESSING events on this firmware path: fall back to
+   -- the release delta, still pixel-based (not per-message).
+   app.chat_scroll=(app.chat_scroll or 0)+dy;clamp_scroll()
+   swipe.consumed=true;swipe.consumed_tick=app.ticks or 0
+   if render then render() end
+  elseif dx>=56 and math.abs(dy)<=56 then
+   swipe.consumed=true;swipe.consumed_tick=app.ticks or 0
+   if go_back then protect(go_back) end
+  end
+ end
+ swipe.x,swipe.y,swipe.last_y,swipe.dragging=nil,nil,nil,false
+end
+local function pressable(item)
+ local b=item.object
+ -- Gesture bubbling is page-dependent (set_gesture_bubble
+ -- in render): sub-pages must not bubble (system would exit
+ -- the whole app), home must bubble so swipe exits.
+ b:onevent(lvgl.EVENT.CLICKED,function()
+  -- beta.21: a consumed swipe suppresses only the CLICKED that
+  -- immediately follows it, never a later real tap.
+  if swipe.consumed then
+   swipe.consumed=false
+   if (app.ticks or 0)-swipe.consumed_tick<=2 then return end
+  end
+  app.tap_count=(app.tap_count or 0)+1
+  if item.enabled and item.action then protect(item.action)end end)
+ if lvgl.EVENT.PRESSED then
+  b:onevent(lvgl.EVENT.PRESSED,function()
+   swipe_begin()
+   if item.enabled and item.press_color then b:set{bg_color=item.press_color} end
+  end)
+ end
+ if lvgl.EVENT.PRESSING then
+  b:onevent(lvgl.EVENT.PRESSING,swipe_pressing)
+ end
+ local function release()
+  swipe_end()
+  if item.base_color then b:set{bg_color=item.base_color} end
+ end
+ if lvgl.EVENT.RELEASED then b:onevent(lvgl.EVENT.RELEASED,release) end
+ if lvgl.EVENT.PRESS_LOST then b:onevent(lvgl.EVENT.PRESS_LOST,release) end
+end
 for i=1,40 do
- local b=lvgl.Object(root,{w=36,h=40,bg_opa=lvgl.OPA(100),border_width=0,pad_all=0,radius=10})
+ local b=lvgl.Object(root,{w=46,h=46,bg_opa=lvgl.OPA(100),border_width=0,pad_all=0,radius=23})
  b:clear_flag(lvgl.FLAG.SCROLLABLE);b:add_flag(lvgl.FLAG.CLICKABLE)
- local t=lvgl.Label(b,{text='',text_color=C.wxtext,align=lvgl.ALIGN.CENTER})
- local item={object=b,text=t};keys[i]=item
- b:onevent(lvgl.EVENT.CLICKED,function()if item.enabled and item.action then protect(item.action)end end)
+ local t=no_click(lvgl.Label(b,{text='',text_color=DS.text,align=lvgl.ALIGN.CENTER}))
+ local item={object=b,text=t};keys[i]=item;pressable(item)
 end
 for i=1,6 do
- local b=lvgl.Object(root,{w=width-24,h=48,bg_opa=lvgl.OPA(100),border_width=0,pad_all=0,radius=16})
+ local b=lvgl.Object(root,{w=width-32,h=52,bg_opa=lvgl.OPA(100),border_width=0,pad_all=0,radius=DS.radius_card})
  b:clear_flag(lvgl.FLAG.SCROLLABLE);b:add_flag(lvgl.FLAG.CLICKABLE)
- local t=lvgl.Label(b,{text='',text_color=C.text,align=lvgl.ALIGN.CENTER})
- local item={object=b,text=t};buttons[i]=item
- b:onevent(lvgl.EVENT.CLICKED,function()if item.enabled and item.action then protect(item.action)end end)
+ local t=no_click(lvgl.Label(b,{text='',text_color=DS.text,align=lvgl.ALIGN.CENTER}))
+ local item={object=b,text=t};buttons[i]=item;pressable(item)
 end
--- Fit each complete rectangle inside the capsule, with an 8 px arc margin.
--- On 212 x 520, the end caps have radius 106 and centres at y=106/414.
--- (Same geometry as lua/main.lua, the r3 client app, proven on hardware.)
--- LESSON FROM TEST3 (2026-12-10): the old place() treated the pill
--- screen as a circle of radius 106 centred at y=260, so any element
--- whose centre was more than ~98 px from y=260 got width 0 — the home
--- buttons (y=372/442), the title (y=86) and the back button (y=26)
--- were invisible and untappable, while only mid-screen lines showed.
--- test1/test2 never caught it because they auto-started on load and
--- never needed a tap. The correct dy is the distance into the end
--- caps, not from the vertical centre.
+-- beta.16: the + is a drawn icon (two white bars), not a
+-- text glyph. Created after the button pool so it sits above
+-- the blue capsule; hidden unless the home page shows it.
+local plus_bars={}
+for i=1,2 do
+ local b=lvgl.Object(root,{w=26,h=6,bg_color=0xffffff,bg_opa=lvgl.OPA(100),border_width=0,pad_all=0,radius=3})
+ b:clear_flag(lvgl.FLAG.SCROLLABLE);no_click(b);plus_bars[i]=b
+end
+-- beta.17 place(): exact grid coordinates, no arc-inset
+-- squeeze. beta.16 clamped every rectangle into the capsule
+-- chord, which crushed the bottom bar and cards into each
+-- other on hardware (2026-12-18 photos). Pages now lay out
+-- inside the DS grid bands by construction (layout test
+-- asserts no overlap); place only scales y to the panel.
 local function place(obj,x,y,w,h)
  y,h=math.floor(y*height/520),math.floor(h*height/520)
- local radius=width/2
- local dy=math.max(0,radius-y,y+h-(height-radius))
- local inset=math.max(16,math.ceil(radius-math.sqrt(math.max(0,(radius-8)*(radius-8)-dy*dy))))
- x=math.max(x or inset,inset);w=math.min(w or width-2*inset,width-inset-x)
+ x=x or DS.margin;w=w or width-2*DS.margin
  obj:set{w=w,h=h,align={type=lvgl.ALIGN.TOP_LEFT,x_ofs=x,y_ofs=y}}
  obj:clear_flag(lvgl.FLAG.HIDDEN)
+ return x,w
 end
-local function text(i,value,y,size,h,color,x,w)
- local o=labels[i];place(o,x,y,w,h)
- o:set{text=value,text_font=font(size),text_color=color or C.text,text_align=2}
+-- Centred text line (stock title/body style). weight='Demibold'
+-- for page titles and big numerals.
+local function text(i,value,y,size,h,color,x,w,weight)
+ local o=labels[i];local _,bw=place(o,x,y,w,h)
+ -- beta.16: never more than two lines on screen; truncate
+ -- with ellipsis at the two-line capacity for this width.
+ value=fit_text(value,bw*2,size)
+ o:set{text=value,text_font=font(size,weight),text_color=color or DS.text,text_align=2}
 end
+local function panel(i,y,h,x,w,color,radius)
+ local p=panels[i];place(p,x or DS.margin,y,w or width-2*DS.margin,h)
+ p:set{bg_color=color or DS.input,radius=radius or DS.radius_card}
+end
+-- Button kinds: primary = blue capsule, stop = dark red
+-- capsule, card = big blue-purple list card (left-aligned
+-- Demibold, radius 26 like the stock timer cards), row =
+-- settings list row, input = recessed input field, nil =
+-- secondary card capsule.
 local function button(i,value,y,h,action,kind,enabled,x,w)
  local b=buttons[i];b.enabled=enabled~=false;b.action=action
- place(b.object,x,y,w,h)
- local wx=(app.page=='chat' or app.page=='conv' or app.page=='phrases' or app.page=='role'
-  or app.page=='ime' or app.page=='paircode' or app.page=='group'
-  or app.page=='add' or app.page=='settings' or app.page=='confirm')
- b.object:set{radius=24,bg_color=not b.enabled and (wx and 0xdcdcdc or 0x252b2d) or kind=='primary' and (wx and C.wxprimary or C.accent) or kind=='stop' and C.stop or (wx and C.wxwhite or C.card)}
- b.text:set{text=value,text_font=font(18),text_align=2,text_color=not b.enabled and (wx and 0xaaaaaa or 0x65706d) or kind=='primary' and (wx and C.wxwhite or C.dark) or (wx and C.wxtext or C.text)}
+ local bx,bw=place(b.object,x,y,w,h)
+ local base,press
+ if not b.enabled then base,press=DS.disabled,DS.disabled
+ elseif kind=='primary' then base,press=DS.accent,DS.accent_press
+ elseif kind=='stop' then base,press=DS.stop,DS.danger
+ elseif kind=='input' then base,press=DS.input,DS.card
+ else base,press=DS.card,DS.card_press end
+ b.base_color,b.press_color=base,press
+ -- beta.29: primary capsules are full pills at any height
+ -- (home + is 64 high like the stock alarm page); only
+ -- list cards keep the card radius.
+ local radius=(kind=='card') and DS.radius_card or math.floor(h/2)
+ b.object:set{radius=radius,bg_color=base}
+ local left=(kind=='card' or kind=='row' or kind=='input')
+ local size=(kind=='card' and 21) or 19
+ if bw>=110 then
+  while size>15 and fit_text(value,bw-12,size)~=value do size=size-2 end
+  value=fit_text(value,bw-12,size)
+ end
+ if left then
+  b.text:set{text=value,w=math.max(40,bw-32),h=28,
+   text_font=font(size,kind=='card' and 'Demibold' or nil),
+   text_align=0,text_color=not b.enabled and DS.faint or DS.text,
+   align={type=lvgl.ALIGN.TOP_LEFT,x_ofs=16,y_ofs=math.floor((h-28)/2)}}
+ else
+  b.text:set{text=value,w=bw,h=28,text_font=font(size,'Demibold'),
+   text_align=2,text_color=not b.enabled and DS.faint or DS.text,
+   align={type=lvgl.ALIGN.TOP_LEFT,x_ofs=0,y_ofs=math.floor((h-28)/2)}}
+ end
 end
+-- Round key (stock keyboard / keypad): full-round radius,
+-- card fill, blue when primary.
 local function key(i,value,x,y,w,h,action,kind,enabled,size)
  local b=keys[i];if not b then return end
  b.enabled=enabled~=false;b.action=action
- place(b.object,x,y,w,h)
- b.object:set{radius=10,bg_color=not b.enabled and 0xdcdcdc or kind=='primary' and C.wxprimary or C.wxwhite}
- b.text:set{text=value,text_font=font(size or 16),text_align=2,text_color=not b.enabled and 0xaaaaaa or kind=='primary' and C.wxwhite or C.wxtext}
+ local bx,bw=place(b.object,x,y,w,h)
+ local base,press
+ if not b.enabled then base,press=0x171a2e,0x171a2e
+ elseif kind=='primary' then base,press=DS.accent,DS.accent_press
+ else base,press=DS.card,DS.card_press end
+ b.base_color,b.press_color=base,press
+ b.object:set{radius=math.floor(math.min(bw,h)/2),bg_color=base}
+ if bw>=64 then value=fit_text(value,bw-6,size or 19) end
+ b.text:set{text=value,w=bw,h=26,text_font=font(size or 19),
+  text_align=2,text_color=not b.enabled and 0x565d85 or DS.text,
+  align={type=lvgl.ALIGN.TOP_LEFT,x_ofs=0,y_ofs=math.floor((h-26)/2)}}
 end
 local function clock_text()
  local ok,s=pcall(os.date,'%H:%M')
  if ok and type(s)=='string' and s:match('^%d%d:%d%d$') then return s end
  return '--:--'
 end
-local function draw_time(wxpage)
- place(time_label,math.floor((width-120)/2),14,120,28)
- time_label:set{text=clock_text(),text_font=font(20),
-  text_align=2,text_color=wxpage and C.wxtext or C.text}
+local function draw_time()
+ time_label:clear_flag(lvgl.FLAG.HIDDEN)
+ time_label:set{text=clock_text(),w=120,h=24,text_font=font(17,'Demibold'),
+  text_align=2,text_color=DS.text,
+  align={type=lvgl.ALIGN.TOP_LEFT,x_ofs=math.floor(width/2)-60,y_ofs=14}}
 end
--- test22 WeChat-style bubbles: 4 rows, bubble background + text
--- label, NO avatars (user request). The text label is a CHILD of
--- the bubble background, so it is positioned in bubble-local
--- coordinates; test21 placed it with absolute screen coordinates
--- (place()), which pushed it outside the bubble — own and peer
--- bubble text never showed on hardware. Created once, hidden
--- except on the chat page.
+-- Stock page header (sleep page): small centred time,
+-- Demibold title under it, optional muted subtitle.
+local function header(title,subtitle)
+ text(1,title,42,28,36,DS.text,nil,nil,'Demibold')
+ if subtitle then text(2,subtitle,80,14,22,DS.muted) end
+ return DS.content_top
+end
+-- Chat bubbles: own = stock blue right, peer = card left,
+-- width follows text length, radius 20, no avatars. The text
+-- label is a child in bubble-local coordinates (test21/22).
 local bubbles={}
-for i=1,4 do
- local bg=lvgl.Object(root,{w=140,h=44,bg_opa=lvgl.OPA(100),border_width=0,pad_all=0,radius=10})
- bg:clear_flag(lvgl.FLAG.SCROLLABLE)
- local t=lvgl.Label(bg,{text='',text_color=C.wxtext})
+-- beta.28: 8 bubbles for pixel scrolling (viewport shows
+-- ~6 rows plus one partial at each edge).
+for i=1,8 do
+ local bg=lvgl.Object(root,{w=140,h=46,bg_opa=lvgl.OPA(100),border_width=0,pad_all=0,radius=20})
+ bg:clear_flag(lvgl.FLAG.SCROLLABLE);no_click(bg)
+ local t=no_click(lvgl.Label(bg,{text='',text_color=DS.text}))
  bubbles[i]={bg=bg,text=t}
 end
 local function bubble(i,entry,peer,y)
  local b=bubbles[i]
  local mine=entry.dir=='me'
- local mark=mine and ((entry.state=='delivered' or entry.state=='sent') and ' ✓' or entry.state=='failed' and ' ✗' or ' …')
+ local mark=mine and ((entry.state=='delivered' or entry.state=='sent') and ' 已达' or entry.state=='failed' and ' 失败' or ' …')
   or entry.state=='raw' and ' ·裸' or entry.state=='group' and ' ·群' or ''
  local body=short(entry.text..mark,11)
- place(b.bg,mine and width-156 or 16,y,140,44)
- b.bg:set{bg_color=mine and C.wxgreen or C.wxwhite}
+ local chars=#utf8_chars(body)
+ local w=math.min(150,math.max(64,36+chars*15))
+ -- beta.28 clip: crop partial bubbles at the viewport
+ -- edges (104..398) instead of covering header/buttons.
+ local h,ty=42,9
+ if y<104 then h=42-(104-y);ty=9-(104-y);y=104 end
+ if y+h>398 then h=398-y end
+ if h<10 then return end
+ place(b.bg,mine and width-DS.margin-w or DS.margin,y,w,h)
+ b.bg:set{bg_color=mine and DS.accent or DS.card,radius=20}
+ if h<26 then b.text:add_flag(lvgl.FLAG.HIDDEN);return end
  b.text:clear_flag(lvgl.FLAG.HIDDEN)
- b.text:set{text=body,w=120,h=26,text_font=font(16),text_align=2,text_color=C.wxtext,align={type=lvgl.ALIGN.TOP_LEFT,x_ofs=10,y_ofs=10}}
+ b.text:set{text=body,w=w-20,h=26,text_font=font(17),text_align=2,text_color=DS.text,align={type=lvgl.ALIGN.TOP_LEFT,x_ofs=10,y_ofs=ty}}
 end
+-- beta.16 page stack: right-swipe pops ONE level, never
+-- exits the whole app from a sub-page. beta.19: on-screen
+-- back buttons removed (user: 可以右滑返回了就删返回按钮）;
+-- home right-swipe exits via the system gesture.
+local page_stack={}
+local function go_raw(page) app.page=page end
 go=function(page)
  -- beta.5 silent restore stays on the friend list: background
  -- chain pages must not hijack the opening screen.
  if app.restore_silent and page=='problem' then recover_to_conv();return end
  if app.restore_silent and (page=='running' or page=='chat'
-   or page=='steps' or page=='client') then app.page='conv'
- else app.page=page end
-end
--- beta.3 bottom tab bar (user sketch): 1 friend list,
--- 2 add friend, 3 settings. y=430 keeps all three cells
--- inside the bottom arc chord (place() would crush the
--- outer cells any lower). Keys 37-39 are reserved for tabs.
-local function draw_tabs()
- local tabs={{'好友','conv'},{'添加','add'},{'设置','settings'}}
- for i,t in ipairs(tabs) do
-  local label,page=t[1],t[2]
-  key(36+i,label,29+(i-1)*53,430,48,44,function()go(page)end,
-   app.page==page and 'primary' or nil,true,16)
+   or page=='steps' or page=='client') then page='conv' end
+ if page==app.page then return end
+ if page=='conv' or page=='home' then
+  page_stack={}
+ elseif page_stack[#page_stack]==page then
+  -- beta.18: navigating back to the page on top of the stack
+  -- (ime->chat, confirm->settings) pops it instead of
+  -- stacking a duplicate the swipe would land on again.
+  table.remove(page_stack)
+ elseif app.page and app.page~='running' and app.page~='problem'
+   and app.page~='installing' and app.page~='installed' then
+  page_stack[#page_stack+1]=app.page
+  if #page_stack>8 then table.remove(page_stack,1) end
  end
+ go_raw(page)
+end
+go_back=function()
+ local prev=table.remove(page_stack)
+ if prev then go_raw(prev);render();return true end
+ if app.page~='conv' and BANDCHAT_APP_MODE then go_raw('conv');render();return true end
+ if app.page~='home' and not BANDCHAT_APP_MODE then go_raw('home');render();return true end
+ -- beta.19: already home. Returning false leaves the swipe
+ -- to the system gesture (bubble enabled on home in
+ -- render), which exits the app like a stock app.
+ return false
+end
+-- beta.25: hardware photo both bands stuck on 需要重启恢复
+-- 阶段 E1 with no code and no button (release problem page
+-- hid problem_code and had no exit). A start failure after
+-- the bounded rebuild retries is no longer a dead page: it
+-- degrades to the friend list with the graded code in the
+-- notice, role cleared, so broadcast/connect can be retried
+-- by hand; reboot is only the last resort in the wording.
+local function degrade_start(code,notice)
+ app.error_frozen=nil;app.restore_silent=false
+ app.auto=false;app.auto_client=false;app.role=nil
+ app.problem_code=code;set_stage('E1')
+ app.role_notice=notice
+ log('degrade start '..code)
+ go(BANDCHAT_APP_MODE and 'conv' or 'home');render()
+end
+-- beta.18: NO bottom tab bar (user: 不要那三个按钮底栏).
+-- Navigation is the home blue + capsule -> menu （添加好友/
+-- 群聊/设置）, and right-swipe pops one level; only the
+-- home page swipe exits the app.
+local function draw_plus()
+ if not BANDCHAT_APP_MODE or app.page~='conv' then return end
+ -- beta.29: stock alarm-page size (user photo 2026-12-19):
+ -- wide blue pill ~60% of screen width, 64 high, centred at
+ -- the bottom (y424..488, same bottom edge as before).
+ -- Friend cards end at y368 (4 cards max), so no overlap.
+ local w=math.floor(width*0.6)
+ local x=math.floor((width-w)/2)
+ button(6,'',424,64,function()go('menu')end,'primary',true,x,w)
+ local cx=width/2
+ place(plus_bars[1],cx-18,452,36,8)
+ plus_bars[1]:set{bg_color=0xffffff,radius=4}
+ place(plus_bars[2],cx-4,438,8,36)
+ plus_bars[2]:set{bg_color=0xffffff,radius=4}
 end
 local function problem(title,message)
  if app.restore_silent then log('restore degraded: '..tostring(title));recover_to_conv();return end
@@ -621,10 +997,26 @@ local function show_error(err)
  app.error_frozen=true
 end
 protect=function(fn)
- if not alive or not active or busy then return end
+ if not alive or not active or busy then
+  log('tap blocked alive='..tostring(alive)..' active='
+   ..tostring(active)..' busy='..tostring(busy));return end
+ local page_before=app.page
  busy=true;local ok,err=pcall(fn);busy=false
- if not ok then show_error(err)end
- render()
+ if not ok then
+  -- beta.20: a page-action error degrades to the friend list
+  -- with a stage code instead of freezing on an error page;
+  -- only repeated errors freeze for diagnosis.
+  -- beta.21: if the action already navigated (friend tap ->
+  -- chat) before a background step threw, STAY on that page;
+  -- bouncing to conv read on hardware as 'tap does nothing'.
+  app.ui_errors=(app.ui_errors or 0)+1
+  log('ui error '..app.ui_errors..': '..tostring(err))
+  if app.ui_errors>=3 then show_error(err)
+  elseif app.page~=page_before then
+   set_stage('E1');app.role_notice='后台失败 E1，聊天可看历史'
+  else set_stage('E1');app.role_notice='已自动恢复';app.page='conv' end
+ end
+ local ok_r=pcall(render);if not ok_r then pcall(render) end
 end
 -- Server state block (State+776, 32 words; layout mirrors native/bridge.c).
 -- test6 adds heap_opaque (word 22, variant A's mm_malloc opaque — Umem,
@@ -642,6 +1034,12 @@ end
 -- Umem heap pointers, not SRAM (see native/bridge.c srv_adv_alive).
 local function read_srv()
  local w=transport.peek(776,62)
+ -- beta.26 mailbox diag (State+18944: seq,len,resp_count,
+ -- resp_rc). An attach-only old resident has no mailbox;
+ -- masked values then are heap noise, diag only.
+ local mb={0,0,0,0}
+ local ok_mb,w_mb=pcall(transport.peek,18944,4)
+ if ok_mb and w_mb then mb=w_mb end
  -- test10 rx_data: words 46-53, little-endian bytes.
  local rxb={}
  for i=46,53 do
@@ -670,7 +1068,9 @@ local function read_srv()
   -- writes, last read handle (see native/bridge.c).
   cccd_count=(w[62] or 0)%256,cccd_val=math.floor((w[62] or 0)/256)%256,
   other_count=math.floor((w[62] or 0)/65536)%256,
-  read_handle=math.floor((w[62] or 0)/16777216)%256}
+  read_handle=math.floor((w[62] or 0)/16777216)%256,
+  mailbox_seq=mb[1],mailbox_len=mb[2],mailbox_resp=mb[3],
+  mailbox_rc=s32(mb[4])}
 end
 -- Printable view of the last write (first 18 bytes) + hex view.
 local function rx_text(s)
@@ -836,7 +1236,15 @@ local function try_reuse_old()
  return true
 end
 local function boot_step(auto,from_restore,phone)
- if not from_restore then app.restore_silent=false end
+ -- beta.8 role lock, other direction: a live client session must
+ -- not stack a broadcast under it. Switching role needs reboot
+ -- (registration appends without dedup).
+ if app.role=='client' and client_session and not client_session.closed
+   and not from_restore then
+  app.role_notice='你是连接端，输对方配对码即可；改广播请重启'
+  go(client_session.phase=='ready' and 'chat' or 'client');render();return
+ end
+ if not from_restore then app.restore_silent=false;app.pending_restore=nil end
  set_stage(app.restore_silent and 'R1' or 'B1')
  app.role='server'
  -- beta.6 phone mode is the same broadcast server; only the
@@ -898,8 +1306,7 @@ local function boot_step(auto,from_restore,phone)
    server_chat();go('running');render();return
   end
   if old.blocked or not old.same then
-   app.problem_title='旧会话仍在';app.problem_message='旧连接还在运行，请重启手环后重新打开'
-   app.problem_code='REG-DUP-REBOOT';go('problem');render();return
+   degrade_start('REG-DUP','旧会话仍在 REG-DUP，稍后重试');return
   end
   log('attach-only failed on own resident, falling back to normal start')
  end
@@ -939,8 +1346,7 @@ local function boot_step(auto,from_restore,phone)
  end
  if not started then
   if not app.auto then error(start_err,0) end
-  app.problem_title='需要重启恢复';app.problem_message='请重启手环后重新打开'
-  app.problem_code='INIT-START';go('problem');render();return
+  degrade_start('INIT-START','启动未完成 INIT-START，点广播重试');return
  end
  app.boot_stage='poll'
  if transport.recovered_from then log('BLE recovered: '..transport.recovered_from) end
@@ -1028,6 +1434,51 @@ local function stop_adv()
  end
  app.phase='working';go('running');render()
 end
+-- beta.9 role exit: the beta.8 role lock stopped accidental
+-- flips but also trapped the user — both bands broadcasting,
+-- reboot restored both into broadcast, no way out (2026-12-17
+-- photo). The lock guards accidents, never a deliberate exit:
+-- 停止广播 on the add page and 重置连接状态 in settings clear
+-- the role and the persisted session role.
+local function clear_role(notice)
+ app.role=nil;app.phone_mode=false;app.auto=false
+ app.auto_client=false;app.link_seen=false;app.pair_sent=false
+ app.known_friend=nil;app.role_notice=notice
+ app.session.role=nil;app.session.kind='band'
+ if save_session then save_session() end
+ if chat_ep then chat_ep.plain=false end
+ set_stage('S0')
+end
+local function stop_broadcast()
+ local ptr=app.srv and app.srv.adv_ptr or 0
+ if app.role=='server' and app.step>=6 and ptr~=0 then
+  -- Real advertising: op 27 first; finish_step clears the
+  -- role and lands on the friend list when it completes.
+  app.exit_role=true
+  stop_adv()
+  return
+ end
+ -- Nothing actually on air (restored role, reboot cleared
+ -- advertising): clearing the role is the whole exit.
+ clear_role('已退出广播')
+ app.step=math.min(app.step,2);app.phase='idle';app.work=nil
+ go('conv');render()
+end
+local function reset_connection()
+ if client_session and not client_session.closed then
+  pcall(client_session.disconnect)
+  client_session=nil
+  clear_role('已重置连接状态')
+  app.step=0;app.phase='idle';app.work=nil
+  go('conv');render();return
+ end
+ if app.role=='server' and app.step>=6 then
+  stop_broadcast();return
+ end
+ clear_role('已重置连接状态')
+ app.step=math.min(app.step,2);app.phase='idle';app.work=nil
+ go('conv');render()
+end
 -- Name a failed step. A -125 is the closing guard (attach missing),
 -- never an ENABLE failure; a -22 on a staged op is a wrong-order tap.
 -- A -30 on register means the client instance's +0xac slot is already
@@ -1057,7 +1508,7 @@ local function diagnose(work,rc)
  elseif rc==-16 then
   return '此步已在运行或已完成',work.name..' 拒绝 rc=-16','STEP-BUSY'
  elseif rc==-31 and work.key=='notify' then
-  return '尚无手机地址','先让手机连接并写一次特征，再发通知','NOTIFY-NOPEER'
+  return '尚无对方地址','先让对方连接并写一次特征，再发通知','NOTIFY-NOPEER'
  elseif rc==-22 and work.key=='notify' then
   return '未在广播','请先完成广播 type5 再发通知','NOTIFY-NOADV'
  elseif rc==-32 and work.key=='register' then
@@ -1077,7 +1528,35 @@ local function diagnose(work,rc)
  end
 end
 local function finish_step(work,rc)
- app.last_rc=rc;app.srv=read_srv();log_srv('op'..work.op)
+ app.last_rc=rc
+ -- beta.8: event counters are owned by the srv poll block in
+ -- update(); refreshing app.srv here swallowed a write that
+ -- arrived while an op was in flight (pair frame lost, peer
+ -- showed no reaction). Preserve previous counters so the
+ -- poll block still sees the transition.
+ local prev_srv=app.srv;app.srv=read_srv()
+ if prev_srv then
+  for _,k in ipairs({'rx_count','conn_count','disc_count','read_count','cccd_count'}) do
+   app.srv[k]=prev_srv[k]
+  end
+ end
+ log_srv('op'..work.op)
+ if work.key=='readv' then
+  -- beta.11 re-advertise after peer disconnect: rc 0 = fresh
+  -- advertiser on the same registration, -16 = still running.
+  -- Either way stay on the current page, never steps/problem.
+  log('readv rc='..rc)
+  if rc==0 or rc==-16 then
+   app.step=6;app.link_seen=false
+   if not (chat_ep and chat_ep.paired) then
+    app.role_notice='已恢复广播，等待对方输码'
+   end
+  else
+   app.role_notice='恢复广播失败 READV'..rc
+   set_stage('PAIR')
+  end
+  app.phase='idle';app.work=nil;return
+ end
  if work.key=='chatnotify' then
   -- Chat frame notify: rc!=0 (e.g. -31 no peer yet) is not a
   -- problem page; the chat layer retries on ack timeout.
@@ -1094,7 +1573,49 @@ local function finish_step(work,rc)
    rc,app.inject_code,(ad and ad.id) or 0,(ad and ad.state) or 0,
    (ad and ad.patch) or 0,(ad and ad.desc) or 0,(ad and ad.page) or 0,
    (ad and ad.counter_before) or 0,(ad and ad.counter_after) or 0))
-  app.phase='idle';app.work=nil;go('installed');return
+  app.phase='idle';app.work=nil
+  -- beta.30: always re-register the widget after inject.
+  -- Registration is RAM-only and vanishes on reboot while
+  -- the home layout slot persists, leaving a blank tile
+  -- (hardware 2026-12-19); native op39 is idempotent
+  -- (state flag + widget_id scan), so repeating it cannot
+  -- stack duplicates.
+  if rc==0 then
+   app.widget_tried=true
+   app.work={idx=0,op=39,key='widget',name='注册系统小组件',attaching=false,from_install=true}
+   app.phase='working'
+   if app.attached then send_op(39) else app.work.attaching=true;send_op(1) end
+   return
+  end
+  go('installed');return
+ end
+ if work.key=='widget' then
+  -- beta.17: probe entry removed (rebooted on tap); this
+  -- branch is unreachable from the UI. beta.16 probe
+  -- unproven): report the native diag words on the widget
+  -- page; reboot undoes the registration.
+  local ok_w,wd=pcall(function()
+   local w=transport.peek(18928,4)
+   return {state=w[1],rc=s32(w[2]),desc=w[3],total=w[4]} end)
+  if ok_w then app.widget_diag=wd end
+  local codes={[0]='WIDGET-OK',[-45]='WIDGET-NOAPP',
+   [-46]='WIDGET-NODESC',[-47]='WIDGET-NOFN',
+   [-48]='WIDGET-NOAPPEND',[-49]='WIDGET-SLOT',
+   [-12]='WIDGET-NOMEM'}
+  app.widget_code=codes[rc] or ('WIDGET-FAIL'..rc)
+  app.widget_note=app.widget_code
+   ..(ok_w and string.format(' 总数%d',wd.total or 0) or '')
+   ..' · 去系统添加小部件列表找环聊'
+  log('widget register rc='..rc..' '..app.widget_note)
+  app.phase='idle';app.work=nil
+  -- beta.33: refreshed only on real success (see
+  -- try_widget_reregister); failure stays retryable.
+  app.widget_refreshing=false
+  if rc==0 then app.widget_refreshed=true end
+  -- beta.30: a background re-register (app open / wake) must
+  -- never drag the user off the page they are on.
+  if work.background then render();return end
+  go(work.from_install and 'installed' or 'widget');return
  end
  if work.key=='alive' then
   -- op 34 returns 1 (present) / 0 (absent) — both are valid
@@ -1182,7 +1703,7 @@ local function finish_step(work,rc)
    auto_advance();return
   end
  end
- if rc~=0 then
+ if rc~=0 and not (work.key=='stop' and app.exit_role and rc==-22) then
   -- test11: keep the notify rc visible on the steps page after
   -- returning from the problem page (rc distinguishes no-peer
   -- -31 / bluetoothd refusal / queued-but-undelivered rc=0).
@@ -1192,13 +1713,19 @@ local function finish_step(work,rc)
   app.phase='idle';app.work=nil
   return
  end
- if work.key=='stop' then
-  -- Advertising stopped: the staged run can start again from ENABLE
-  -- (transport still up, attach still valid).
-  app.lines={'已停止广播 IPC68 rc=0'};app.link_seen=nil
+ if work.key=='stop' and (rc==0 or (app.exit_role and rc==-22)) then
+  -- Advertising stopped (or was already off): the staged run
+  -- can start again from ENABLE (transport still up).
+  app.lines={'已停止广播 IPC68 rc='..rc};app.link_seen=nil
   app.auto=false -- manual diagnostic stop ends the auto chain
   app.alive_count=0;app.alive_first_bit=nil;app.adv_ticks=nil
-  app.step=2;app.phase='idle';app.work=nil;go('steps');return
+  app.step=2;app.phase='idle';app.work=nil
+  if app.exit_role then
+   app.exit_role=false
+   clear_role('已退出广播')
+   go('conv')
+  else go('steps') end
+  return
  end
  if work.key=='attach' then app.attached=true end
  local s=app.srv
@@ -1218,6 +1745,9 @@ local function finish_step(work,rc)
  end
  if line then app.lines[#app.lines+1]=line end
  app.step=math.max(app.step,work.idx);app.phase='idle';app.work=nil
+ -- beta.8: a chat notify (op37) completing must not yank the
+ -- UI to the steps page; stay wherever the user is (chat).
+ if work.key=='chatnotify' then return end
  if app.auto then auto_advance() else go('steps') end
 end
 
@@ -1227,12 +1757,20 @@ end
 -- disconnect requires a reboot, so a stale server registration can
 -- never stack under a client session or vice versa.
 local function boot_client(friend,code,manual,from_restore)
+ -- beta.8 role lock: a broadcasting band must not flip to client
+ -- when the user also taps 配对连接 (beta.7 photo: both bands
+ -- ended up clients, nobody advertising, peer never reacted).
+ -- Single-sided pairing: the peer types OUR code, we do nothing.
+ if app.role=='server' and app.step>=6 and not from_restore then
+  app.role_notice='你是广播端，对方输你的配对码即可'
+  set_stage('PAIR');go('chat');render();return
+ end
  if not from_restore then app.restore_silent=false end
  set_stage(app.restore_silent and 'R1' or 'C1')
  app.role='client'
  app.known_friend=friend
  app.pair_input=code or ''
- app.pair_sent=false;app.auto_scanned=false
+ app.pair_sent=false;app.auto_scanned=false;app.scan_tries=0;app.scan_since=0;app.scan_next=0;app.pair_tries=0;app.pair_deadline=0;app.role_notice=nil
  app.auto_client=not manual
  app.session.role='client'
  if friend and friend.addr then app.session.friend_addr=friend.addr end
@@ -1248,8 +1786,7 @@ local function boot_client(friend,code,manual,from_restore)
   -- old broadcast must not read as a client failure.
   reused=try_reuse_old()
   if not reused then
-   app.problem_title='旧会话仍在';app.problem_message='旧连接还在运行，请重启手环后重新打开'
-   app.problem_code='REG-DUP-REBOOT';go('problem');render();return
+   degrade_start('REG-DUP','旧会话仍在 REG-DUP，稍后重试');return
   end
  elseif old and old.unknown then
   -- beta.5: unreadable owner/mw state across reboot must not
@@ -1271,8 +1808,7 @@ local function boot_client(friend,code,manual,from_restore)
    pcall(transport.close);transport=nil
   end
   if not started then
-   app.problem_title='需要重启恢复';app.problem_message='请重启手环后重新打开'
-   app.problem_code='INIT-START';go('problem');render();return
+   degrade_start('INIT-START','启动未完成 INIT-START，点好友重试');return
   end
  end
  app.boot_stage='poll'
@@ -1283,20 +1819,30 @@ local function boot_client(friend,code,manual,from_restore)
  app.client_pending=nil
  client_chat()
  client_session.on_notify=function(data)chat_ep.receive(data)end
+ client_session.on_disconnect=function()
+  app.hello_sent=false
+  if not (chat_ep and chat_ep.paired) then app.pair_sent=false end
+  app.scan_tries=0;app.scan_next=(app.ticks or 0)+8
+  if app.auto_client then
+   app.role_notice='连接断开，自动重连中 RECON';set_stage('CONN')
+  end
+  log('client link dropped, auto-reconnect armed')
+ end
  go('client');render()
 end
 local function client_devices()
  local out={}
  if client_session then
   for _,d in ipairs(client_session.devices or {})do
-   if d.name=='BandChat' then out[#out+1]=d end
+   if d.bandchat or d.name=='BandChat' then out[#out+1]=d end
   end
  end
  return out
 end
 local function client_scan()
  if client_session and client_session.phase=='idle' and not client_session.op then
-  app.client_pending=nil;client_session.scan()
+  app.client_pending=nil;app.scan_since=app.ticks or 0
+  client_session.scan()
  end
 end
 local function client_select(d)
@@ -1309,8 +1855,59 @@ local function client_write()
  end
 end
 local function client_disconnect()
- app.client_pending=nil
+ app.client_pending=nil;app.auto_client=false
  if client_session then client_session.disconnect() end
+end
+-- beta.27: client chat writes are paced (>=3 ticks apart).
+-- The broadcast band retains only the LAST write (rx_data)
+-- and reads it at 1-2 Hz; an ack immediately followed by a
+-- message fragment overwrote the ack before it was read,
+-- so bubbles stayed … and the peer message never showed.
+local client_tx={}
+local function pump_client_tx()
+ if app.role~='client' or not client_session
+   or client_session.phase~='ready' or #client_tx==0 then return end
+ if client_session.op or #(client_session.queue or {})>0 then return end
+ if (app.ticks or 0)-(app.last_client_tx or -99)<4 then return end
+ app.last_client_tx=app.ticks or 0
+ client_session.write_frame(table.remove(client_tx,1))
+end
+-- beta.27: sending (or waking) on a dead/idle client link
+-- kicks an automatic reconnect to the known friend instead
+-- of queueing into a dead session forever. Bounded by the
+-- scan retry cycle in update(); manual disconnect clears
+-- auto_client so this never fights the user.
+local function kick_reconnect(why)
+ if app.role=='server' then
+  if app.step>=6 and not app.link_seen then
+   app.readv=true
+   app.role_notice='已恢复广播，等待对方重连'
+   log('server send/wake re-advertise '..tostring(why))
+   return true
+  end
+  return false
+ end
+ if app.role~='client' then return false end
+ if client_session and client_session.phase=='ready' then return false end
+ if not (app.known_friend or (chat_ep and chat_ep.paired)
+   or Chat.valid_code(app.pair_input)) then return false end
+ app.auto_client=true
+ app.scan_tries=0;app.scan_next=app.ticks or 0
+ app.reconnect_at=app.ticks or 0
+ app.hello_sent=false
+ if not (chat_ep and chat_ep.paired) then app.pair_sent=false end
+ app.role_notice='连接断开，自动重连中 RECON'
+ set_stage('CONN')
+ log('reconnect kick '..tostring(why))
+ if client_session and (client_session.phase=='failed'
+   or client_session.phase=='closed') then
+  local page=app.page
+  client_session=nil;transport=nil;app.attached=false
+  boot_client(app.known_friend,
+   Chat.valid_code(app.pair_input) and app.pair_input or nil,nil,true)
+  if page=='chat' then go('chat') end
+ end
+ return true
 end
 -- test20 chat layer wiring. History/nickname live in the user
 -- partition so they survive reboot and face removal; the store
@@ -1319,17 +1916,17 @@ end
 local chat_store={
  read=function()return adapter.read('/data/bandchat/history.txt')end,
  write=function(data)
-  if adapter.write('/data/bandchat/history.txt',data) then return true end
+  if adapter.write_atomic('/data/bandchat/history.txt',data) then return true end
   adapter.run('mkdir /data/bandchat')
-  return adapter.write('/data/bandchat/history.txt',data)
+  return adapter.write_atomic('/data/bandchat/history.txt',data)
  end}
 -- test24 friends/session stores (same user partition).
 local function file_store(name)
  return {read=function()return adapter.read('/data/bandchat/'..name)end,
   write=function(data)
-   if adapter.write('/data/bandchat/'..name,data) then return true end
+   if adapter.write_atomic('/data/bandchat/'..name,data) then return true end
    adapter.run('mkdir /data/bandchat')
-   return adapter.write('/data/bandchat/'..name,data)
+   return adapter.write_atomic('/data/bandchat/'..name,data)
   end}
 end
 local friends_store=file_store('friends.txt')
@@ -1354,15 +1951,36 @@ end
 -- conversation, 'all' clears every record. History file and
 -- friend-list previews are updated together; friends and
 -- nickname survive (records are not friends).
-local function delete_records(kind)
+-- beta.18: 清空全部数据 must really clear: friends, history
+-- and session all go (beta.17 only cleared history, so the
+-- friend list still showed 已配对 and the button looked dead).
+-- Nickname (identity) survives in the history meta.
+local function clear_all_data()
  if chat_ep and chat_ep.clear_history then chat_ep.clear_history()
  else
   local _,meta=Chat.store_load(chat_store)
   Chat.store_save(chat_store,{},meta)
  end
- if kind=='all' then
-  for _,f in ipairs(app.friends) do f.last='' end
+ if chat_ep then chat_ep.paired=false;chat_ep.peer_name=nil end
+ app.friends={};save_friends()
+ app.session={};app.pair_code=Chat.make_code(os.time()+7)
+ save_session()
+ app.group_members={};app.group_mode=false
+ app.known_friend=nil;app.chat_peer=nil;app.pair_input=''
+ app.unread=0;app.seen_hist=0;app.chat_scroll=0
+ app.role_notice='已清空全部数据'
+ adapter.write('/data/bandchat/widget.txt','')
+ app.records_cleared=(app.records_cleared or 0)+1
+ log('all data cleared (friends/history/session)')
+end
+local function delete_records(kind)
+ if kind=='all' then clear_all_data();return end
+ if chat_ep and chat_ep.clear_history then chat_ep.clear_history()
  else
+  local _,meta=Chat.store_load(chat_store)
+  Chat.store_save(chat_store,{},meta)
+ end
+ do
   local f=Chat.friend_find(app.friends,nil,chat_ep and chat_ep.peer_name)
    or app.friends[1]
   if f then f.last='' end
@@ -1387,14 +2005,29 @@ auto_advance=function()
  run_step(app.step+1)
 end
 local function ensure_chat(send_fn)
- if chat_ep then return chat_ep end
+ if chat_ep then
+  -- beta.8: rebind the send path to the CURRENT role. The
+  -- endpoint is a singleton; without this a pair_request queued
+  -- after a role switch went out the stale server notify queue
+  -- (or vice versa) and the peer never saw it.
+  chat_ep.send=send_fn
+  chat_ep.plain=app.phone_mode and true or false
+  return chat_ep
+ end
  chat_ep=Chat.new({send=send_fn,now=function()return app.ticks or 0 end,
   store=chat_store,log=log,on_change=function()app.chat_scroll=0 end,
   on_pair=function(code,name)
-   -- Broadcast band: accept only our displayed pairing code.
+   -- Broadcast band auto-accepts: no manual confirmation, the
+   -- peer typing our displayed code is the whole handshake.
+   -- A mismatch must be visible, not silent (无法接受好友):
+   -- show both codes + PAIR-CODE on the chat page.
    if code~=app.pair_code then
-    log('pair rejected code='..tostring(code));return false
+    app.role_notice='配对码不符 PAIR-CODE 对方'..tostring(code)
+    set_stage('PAIR');log('pair rejected code='..tostring(code))
+    if render then render() end
+    return false
    end
+   app.role='server'
    if app.phone_mode then
     name=(name and name~='') and name or '手机'
     app.session.phone_name=name
@@ -1405,7 +2038,12 @@ local function ensure_chat(send_fn)
     remember_friend(addr,name,code)
    end
    app.session.paired_name=name;save_session()
+   -- beta.8 single-sided pairing: auto-accept and surface it.
+   -- Broadcast band needs no code entry and no tap: jump to the
+   -- chat, show the peer nickname as connected.
+   app.link_seen=true;app.role_notice=nil;set_stage('PAIR')
    log('pair accepted name='..tostring(name))
+   go('chat');if render then render() end
    return true
   end,
   on_paired=function(name)
@@ -1414,8 +2052,9 @@ local function ensure_chat(send_fn)
    remember_friend(addr,name,app.pair_input)
    app.session.paired_name=name
    if addr~='' then app.session.friend_addr=addr end
-   save_session()
+   save_session();set_stage('OK');app.role_notice=nil
    log('paired with '..tostring(name))
+   go('chat');if render then render() end
   end,
   on_group=function(text)
    -- Host relay foundation: with one live link there is no
@@ -1441,23 +2080,15 @@ server_chat=function()
   chat_tx[#chat_tx+1]=frame
  end)
 end
--- beta.6 phone connection: same broadcast, phone is remembered
--- as the 'phone' friend so the list/session restore keep it.
-boot_phone=function()
- app.phone_mode=true
- app.session.kind='phone'
- app.session.phone_name=app.session.phone_name or '手机'
- app.session.paired_name=app.session.phone_name
- remember_friend('phone',app.session.phone_name,app.pair_code)
- if chat_ep then
-  chat_ep.plain=true
-  if not chat_ep.peer_name then chat_ep.peer_name=app.session.phone_name end
- end
- boot_step(true,false,true)
-end
+-- beta.9: phone-connection entry removed at user request.
+-- Bare plain-text writes still show as peer bubbles (chat
+-- layer compat); no UI path enters a phone mode any more,
+-- and a legacy 'phone' friend opens history only.
 client_chat=function()
  return ensure_chat(function(frame)
-  if client_session then client_session.write_frame(frame) end
+  if #client_tx>=64 then table.remove(client_tx,1) end
+  client_tx[#client_tx+1]=frame
+  pump_client_tx()
  end)
 end
 chat_hello_once=function()
@@ -1465,19 +2096,6 @@ chat_hello_once=function()
  -- as hex in the phone tool, so it is not sent there.
  if app.phone_mode or app.hello_sent or not chat_ep then return end
  app.hello_sent=true;chat_ep.hello()
-end
-local function cycle_nickname()
- local names=Chat.NICKNAMES
- local cur=app.nickname or names[1]
- local idx=1
- for i,n in ipairs(names)do if n==cur then idx=i end end
- local nxt=names[idx%#names+1]
- app.nickname=nxt
- if chat_ep then chat_ep.set_nickname(nxt)
- else
-  local hist,meta=Chat.store_load(chat_store)
-  meta.nickname=nxt;Chat.store_save(chat_store,hist,meta)
- end
 end
 do
  if BANDCHAT_APP_MODE then
@@ -1487,6 +2105,24 @@ do
  -- (file reads only; restore boot happens at chunk end in
  -- app mode, installer face stays idle).
  app.friends=Chat.friends_load(friends_store)
+ -- beta.18: drop nameless residue and dedupe by name (keep
+ -- the record with a real address) so stale rows cannot
+ -- masquerade as paired friends.
+ do
+  local seen,clean={},{}
+  for _,f in ipairs(app.friends) do
+   if f.name and f.name~='' then
+    local old=seen[f.name]
+    if not old then seen[f.name]=f;clean[#clean+1]=f
+    elseif (old.addr=='phone' or old.addr:sub(1,5)=='name:')
+      and f.addr~='phone' and f.addr:sub(1,5)~='name:' then
+     for i,v in ipairs(clean) do if v==old then clean[i]=f end end
+     seen[f.name]=f
+    end
+   end
+  end
+  if #clean~=#app.friends then app.friends=clean;save_friends() end
+ end
  app.session=Chat.session_load(session_store)
  -- beta.5 sanitize persisted session: /data survives reboot
  -- and overwrite installs, so a stale/corrupt role or address
@@ -1497,9 +2133,12 @@ do
  if app.session.friend_addr and (#app.session.friend_addr>64
    or app.session.friend_addr:find('[%z\1-\31]')) then
   app.session.friend_addr=nil;dirty=true end
- if app.session.kind~='phone' and app.session.kind~='band'
-   and app.session.kind~=nil then app.session.kind=nil;dirty=true end
- app.phone_mode=app.session.kind=='phone'
+ -- beta.9: phone-connection entry removed; a persisted
+ -- kind=phone session opens as a plain band session (the
+ -- phone friend record itself is kept and harmless).
+ if app.session.kind~='band' and app.session.kind~=nil then
+  app.session.kind='band';dirty=true end
+ app.phone_mode=false
  for _,k in ipairs({'paired_name','group','members','phone_name'}) do
   if app.session[k] and #app.session[k]>128 then
    app.session[k]=app.session[k]:sub(1,128);dirty=true end
@@ -1548,9 +2187,245 @@ local function install_stage_prepare()
  adapter.write('/data/bandchat/boot.log','I1 install test25\n') end
  return true
 end
+
+-- beta.23 system-widget page script, written to
+-- /data/bandchat/widget.lua at install; the native widget
+-- create callback runs it inside the home tile. Friend list
+-- comes from friends.txt (addr<TAB>name<TAB>code<TAB>last,
+-- fields %-escaped like chat.lua); tapping a friend writes
+-- the escaped name to widget.txt and the app shell unescapes
+-- it and jumps into that chat when opened (beta.24: a name
+-- containing % used to display escaped and never match).
+local WIDGET_SRC=[=[
+-- beta.29: the home-tile environment is the same luavgl
+-- binding the app shell uses (Object/Label props, :set{},
+-- :onevent, :clear_flag/:add_flag). beta.23-28 used LVGL
+-- C-style set_pos/set_style_text_font/add_event_cb/set_text,
+-- which do not exist here: hardware showed a traceback
+-- (widget.lua:12 set_pos nil) once the tile was added.
+-- Everything runs under pcall; on any failure a plain
+-- WIDGET-E1 page replaces the traceback.
+local function main()
+local lvgl=require('lvgl')
+local W,H=212,520
+pcall(function() W=lvgl.HOR_RES() or W;H=lvgl.VER_RES() or H end)
+local opa=255
+pcall(function() opa=lvgl.OPA(100) end)
+local root=lvgl.Object(nil,{w=W,h=H,bg_color=0x000000,bg_opa=opa,border_width=0,pad_all=0})
+local function flag(o,name,add)
+ local f=lvgl.FLAG and lvgl.FLAG[name]
+ if f and o then
+  if add then pcall(function() o:add_flag(f) end)
+  else pcall(function() o:clear_flag(f) end) end
+ end
+end
+flag(root,'SCROLLABLE')
+local function font(size)
+ local ok,f=pcall(lvgl.Font,'MiSans-Demibold',size)
+ if ok and f then return f end
+ local ok2,f2=pcall(lvgl.Font,'MiSans-Regular',size)
+ if ok2 then return f2 end
+ return nil
+end
+local function place(o,x,y)
+ local tl=lvgl.ALIGN and lvgl.ALIGN.TOP_LEFT
+ if tl then
+  local ok=pcall(function()
+   o:set{align={type=tl,x_ofs=x,y_ofs=y}} end)
+  if ok then return end
+ end
+ pcall(function() o:set{x=x,y=y} end)
+end
+local function label(parent,text,x,y,w,size,color)
+ local o=lvgl.Label(parent,{text=text,w=w,h=34,
+  text_color=color or 0xffffff})
+ place(o,x,y)
+ local f=font(size or 24)
+ if f then pcall(function() o:set{text_font=f} end) end
+ flag(o,'CLICKABLE')
+ return o
+end
+-- beta.30: draw the visible degraded page FIRST (title +
+-- 打开环聊恢复 hint), then load friends and upgrade it.
+-- Hardware beta.29: after a reboot the tile was blank blue
+-- (RAM registration gone, layout slot persisted); any create
+-- that does run must never leave a blank tile, whatever
+-- state friends.txt is in.
+label(root,'环聊好友',16,36,W-32,28)
+local hint=label(root,'打开环聊恢复小组件',16,76,W-32,20,0x9aa0b5)
+local function unescape(s)
+ return (s:gsub('%%(%x%x)',function(h)
+  return string.char(tonumber(h,16)) end))
+end
+local names={}
+pcall(function()
+ local f=io.open('/data/bandchat/friends.txt','rb')
+ if f then
+  local raw=f:read(32768) or '';f:close()
+  for line in (raw..'\n'):gmatch('([^\n]*)\n') do
+   local name=line:match('^[^\t]*\t([^\t]*)')
+   if name and name~='' and #names<5 then
+    names[#names+1]={esc=name,show=unescape(name)} end
+  end
+ end
+end)
+pcall(function() hint:set{text=#names>0 and '点好友进聊天'
+ or '暂无好友，先在环聊添加'} end)
+-- beta.31/32/33: tap a friend -> write widget.txt, then post
+-- native op40 (navigate_app) through the mw shared-memory
+-- channel. beta.31 used io.run, which only exists inside the
+-- app shell (adapter.run injected as transport io); the home
+-- tile has plain Lua io, so launch died at io.run nil and
+-- hardware showed WIDGET-LAUNCH. The host test stubbed
+-- io.run, false-passing. Use os.execute exactly like
+-- adapter.run. beta.32 then rebooted on tap: this handler
+-- blocked the UI thread polling the ack (up to 40 mw
+-- spawns) while the worker synchronously ran navigate_app
+-- into a page transition racing the live click handler.
+-- beta.33: the tap handler only writes widget.txt and
+-- returns; a 250 ms one-shot luavgl Timer posts op40
+-- fire-and-forget (no ack poll), and native op40 itself
+-- only queues -- the worker navigates ~700 ms later with
+-- the UI idle. Failure codes: L1 owner record, L2 mw read,
+-- L3 channel busy, L4 mw write. Navigate rc lands in
+-- boot.log W6/W7/W8 + app.desc34, not on this tile.
+local function launch_app()
+ local code='L1'
+ pcall(function()
+  local function run(cmd)
+   local r=os.execute(cmd);return r==true or r==0 end
+  local f=io.open('/tmp/o66-native-ble-lock/owner','rb')
+  if not f then return end
+  local saved=f:read(256) or '';f:close()
+  local base=tonumber(saved:match('^(%x+) ') or '',16)
+  if not base or base%4~=0 then return end
+  local function mw_read(addr)
+   os.remove('/tmp/bandchat-widget-read.txt')
+   if not run(string.format(
+     'mw %08x 4 > /tmp/bandchat-widget-read.txt',addr)) then
+    return nil end
+   local g=io.open('/tmp/bandchat-widget-read.txt','rb')
+   if not g then return nil end
+   local text=g:read(256) or '';g:close()
+   local v=text:match('=%s*0[xX](%x+)')
+   return v and tonumber(v,16) or nil
+  end
+  local function mw_write(addr,val)
+   return run(string.format('mw %08x=%08x',addr,val))
+  end
+  local req,ack
+  for _=1,3 do
+   req=mw_read(base+56);ack=mw_read(base+60)
+   if not req or not ack then code='L2';return end
+   if req==ack then break end
+  end
+  if req~=ack then code='L3';return end
+  if not mw_write(base+64,40) then code='L4';return end
+  local beat=mw_read(base+596)
+  if beat then mw_write(base+596,(beat+1)%4294967296) end
+  if not mw_write(base+56,(req+1)%4294967296) then
+   code='L4';return end
+  code=true
+ end)
+ return code
+end
+local launching=false
+local launch_timers={}
+for i,entry in ipairs(names) do
+ local card=lvgl.Object(root,{w=W-32,h=60,bg_color=0x2b2f4a,
+  bg_opa=opa,border_width=0,pad_all=0,radius=24})
+ place(card,16,124+(i-1)*70)
+ flag(card,'SCROLLABLE');flag(card,'CLICKABLE',true)
+ label(card,entry.show,16,13,W-64,26)
+ local picked=entry
+ local clicked=lvgl.EVENT and lvgl.EVENT.CLICKED
+ if clicked then
+  pcall(function() card:onevent(clicked,function()
+   if launching then return end
+   launching=true
+   local w=io.open('/data/bandchat/widget.txt','wb')
+   if w then w:write(picked.esc..'\n');w:close() end
+   pcall(function() hint:set{text='正在打开聊天'} end)
+   local function post()
+    local launched=launch_app()
+    if launched~=true then
+     launching=false
+     pcall(function()
+      hint:set{text='打开失败 WIDGET-'..tostring(launched)}
+     end)
+    end
+   end
+   -- Defer the post past this click handler: the handler
+   -- must return and the tile go idle before any mw spawn
+   -- or page transition (beta.32 reboot). Timer is the
+   -- same luavgl binding the app shell uses; if it is
+   -- missing here, post directly rather than never.
+   local deferred=false
+   pcall(function()
+    local t=lvgl.Timer{period=250,repeat_count=1,cb=function()
+     pcall(function() launch_timers[1]:delete() end)
+     post()
+    end}
+    if t then launch_timers[1]=t;deferred=true end
+   end)
+   if not deferred then post() end
+  end) end)
+ end
+end
+end
+local ok=pcall(main)
+if not ok then
+ pcall(function()
+  local lvgl=require('lvgl')
+  local r=lvgl.Object(nil,{w=212,h=520,bg_color=0x000000,
+   border_width=0,pad_all=0})
+  local t=lvgl.Label(r,{text='环聊小组件\n打开环聊恢复\nWIDGET-E1',w=180,h=102,
+   text_color=0xffffff})
+  local tl=lvgl.ALIGN and lvgl.ALIGN.TOP_LEFT
+  if tl then t:set{align={type=tl,x_ofs=16,y_ofs=200}} end
+ end)
+end
+]=]
+
+-- beta.30: widget recovery. Registration is RAM-only; a
+-- reboot leaves the home layout slot pointing at a dead
+-- descriptor and the tile renders blank blue (hardware
+-- 2026-12-19). Opening the app rewrites widget.lua fresh
+-- (a reboot mid-write can corrupt it) and, when the
+-- transport is already alive, re-registers in the
+-- background. Native op39 is idempotent, so this cannot
+-- stack duplicates; failures only update the widget note.
+local function refresh_widget_script()
+ pcall(adapter.write,'/data/bandchat/widget.lua',WIDGET_SRC)
+end
+local function try_widget_reregister()
+ -- beta.33: do not latch widget_refreshed before success.
+ -- beta.30 set it when the background work was merely
+ -- queued, so one attach failure / timeout / busy phase at
+ -- app open disabled recovery for the whole session and
+ -- the tile stayed blank after reboot. widget_refreshing
+ -- only guards overlap; refreshed is set in finish_step
+ -- when op39 actually returns 0, and update() retries
+ -- every ~5 s until then.
+ if app.widget_refreshed or app.widget_refreshing
+   or app.work or app.phase~='idle' then
+  return end
+ if not transport or transport.closed then return end
+ app.widget_refreshing=true
+ app.work={idx=0,op=39,key='widget',name='注册系统小组件',
+  attaching=false,background=true}
+ app.phase='working'
+ if app.attached then send_op(39)
+ else app.work.attaching=true;send_op(1) end
+end
+
 local function install_stage_shell()
  local ok=adapter.write('/data/bandchat/app.lua',APP_SHELL_SRC)
  if not ok then return false,'SHELL-NODATA' end
+ adapter.write('/data/bandchat/widget.lua',WIDGET_SRC)
+ -- beta.24: a widget.txt left over from an older build must
+ -- not make the first app open jump into a chat unasked.
+ adapter.write('/data/bandchat/widget.txt','')
  return true
 end
 local function install_stage_icon()
@@ -1573,15 +2448,6 @@ local function install_stage_icon()
  end
  if not ok then return false,'ICON-FAIL' end
  return true
-end
-local function write_install_files()
- local ok,code=install_stage_prepare()
- if not ok then return false,code end
- ok,code=install_stage_shell()
- if not ok then return false,code end
- ok,code=install_stage_icon()
- if not ok then return false,code end
- return true,'SHELL-OK'
 end
 local function send_inject()
  app.work={idx=0,op=38,key='inject',name='注入应用入口',attaching=false}
@@ -1649,168 +2515,271 @@ local CLIENT_PHASE={starting='启动中',attaching='附加中',idle='待扫描',
  scanning='扫描中',scan_stopping='停扫中',connecting='连接中',
  discovering='发现服务',subscribing='订阅中',ready='已连接',
  failed='失败',closed='已关闭',disconnecting='断开中'}
+-- beta.17: tapping a friend ALWAYS opens that friend's chat
+-- page first (history visible, status line shows link
+-- state); connection work continues behind it. beta.16
+-- routed the tap to client/role/add pages by role, so on
+-- hardware tapping a friend name never entered chat.
+local function open_friend(f)
+ app.group_mode=false
+ -- beta.21: a user tap is explicit navigation. A stuck
+ -- silent-restore flag must not redirect chat->conv in go()
+ -- (client restore that never completes left restore_silent
+ -- set, so every friend tap bounced home: beta.16/17/19).
+ app.restore_silent=false;app.pending_restore=nil
+ if not f then
+  if not app.role then go('add');return end
+  go('chat');render()
+  local ok,err=pcall(function()
+   if not chat_ep then
+    if app.role=='client' then client_chat() else server_chat() end
+   end
+   if app.role=='server' and (app.step or 0)<6 then boot_step(true) end
+  end)
+  if not ok then log('open_friend nil: '..tostring(err))
+   app.role_notice='后台连接失败 CHAT-E1' end
+  if app.page~='chat' then go_raw('chat') end
+  render();return
+ end
+ app.chat_peer=(type(f.name)=='string' and f.name~='' and f.name) or '好友'
+ app.known_friend=f
+ app.role_notice=nil
+ -- Chat page FIRST, unconditionally, before any endpoint or
+ -- connection work; background failures only set the status
+ -- line (CHAT-E1), they never close the chat.
+ go('chat');render()
+ local ok,err=pcall(function()
+  if not chat_ep then
+   if app.role=='client' then client_chat() else server_chat() end
+  end
+  local linked=(app.role=='server' and (app.step or 0)>=6)
+   or (app.role=='client' and client_session
+       and client_session.phase=='ready')
+  if linked or f.addr=='phone' then return end
+  if app.role=='server' then boot_step(true)
+  elseif app.role=='client' and client_session
+    and not client_session.closed then return
+  elseif type(f.addr)=='string' and f.addr:sub(1,5)~='name:' then
+   boot_client(f)
+  end
+ end)
+ if not ok then
+  log('open_friend background: '..tostring(err))
+  set_stage('E1');app.role_notice='后台连接失败 CHAT-E1'
+ end
+ -- Background chain pages (running/client/problem) must not
+ -- hijack the chat the user just opened.
+ if app.page~='chat' then
+  go_raw('chat')
+  while page_stack[#page_stack]=='chat' do table.remove(page_stack) end
+ end
+ render()
+end
+-- beta.17 render: every page laid out on the DS grid
+-- (time/title/subtitle/content/bottom-bar bands), stock
+-- sleep/timer/search pages as reference. Page logic calls
+-- and visible texts are unchanged from beta.16 except the
+-- widget probe (removed: it rebooted the band) and friend
+-- taps (always enter chat).
 render=function()
  if not alive then return end
  for _,l in ipairs(labels)do l:add_flag(lvgl.FLAG.HIDDEN)end
  for _,b in ipairs(buttons)do b.enabled=false;b.object:add_flag(lvgl.FLAG.HIDDEN)end
  for _,b in ipairs(keys)do b.enabled=false;b.object:add_flag(lvgl.FLAG.HIDDEN)end
  for _,b in ipairs(bubbles)do b.bg:add_flag(lvgl.FLAG.HIDDEN);b.text:add_flag(lvgl.FLAG.HIDDEN)end
+ for _,p in ipairs(panels)do p:add_flag(lvgl.FLAG.HIDDEN)end
  prog_track:add_flag(lvgl.FLAG.HIDDEN);prog_fill:add_flag(lvgl.FLAG.HIDDEN)
- local wxpage=(app.page=='chat' or app.page=='conv' or app.page=='phrases' or app.page=='role'
-  or app.page=='ime' or app.page=='paircode' or app.page=='group'
-  or app.page=='add' or app.page=='settings' or app.page=='confirm')
- root:set{bg_color=wxpage and C.wxbg or C.bg}
- draw_time(wxpage)
+ for _,b in ipairs(plus_bars)do b:add_flag(lvgl.FLAG.HIDDEN)end
+ root:set{bg_color=DS.bg}
+ set_gesture_bubble()
+ draw_time()
  if app.page=='home' then
-  -- test22: the face ONLY installs. Role/chat/phrases/diagnostics
-  -- all live in the app; here just the install button, the last
-  -- injection result and log/help diagnostics.
-  text(1,RELEASE and '环聊' or 'BandChat test25',64,24,34)
-  text(2,RELEASE and ('版本 '..VERSION) or '安装器表盘 · 不自动运行',108,18,30,C.muted)
+  -- Installer face: install only, stock title stack.
+  text(1,RELEASE and '环聊' or 'BandChat test25',62,28,38,DS.text,nil,nil,'Demibold')
+  text(2,RELEASE and ('版本 '..VERSION) or '安装器表盘 · 不自动运行',106,16,26,DS.muted)
   text(3,RELEASE and '点安装后，去应用列表打开环聊'
-   or (app.inject_code and ('注入：'..app.inject_code) or '表盘只负责安装，聊天在 app 内'),140,16,28,C.accent)
-  if app.prev_boot and not RELEASE then
-   text(7,'上次启动：'..app.prev_boot,448,14,24,C.muted)
-  end
-  button(6,'安装到应用列表',180,60,start_install,'primary')
+   or (app.inject_code and ('注入：'..app.inject_code) or '表盘只负责安装，聊天在 app 内'),136,15,26,DS.accent)
+  button(6,'安装到应用列表',182,56,start_install,'primary')
   if RELEASE then
-   button(4,'使用说明',262,44,function()go('help')end)
+   button(4,'使用说明',254,48,function()go('help')end)
   else
-   button(3,'查看上次日志',262,44,open_log_page)
-   button(4,'说明',318,44,function()go('help')end)
+   button(3,'查看上次日志',254,48,open_log_page)
+   button(4,'说明',312,48,function()go('help')end)
   end
-  text(5,'重启后 app 入口消失，回表盘重装',384,14,24,C.muted)
-  if RELEASE then text(8,'作者 CoolApk@Chengp',448,13,22,C.muted) end
+  text(5,'重启后 app 入口消失，回表盘重装',384,14,24,DS.muted)
+  if app.prev_boot and not RELEASE then
+   text(7,'上次启动：'..app.prev_boot,416,14,24,DS.muted)
+  end
+  if RELEASE then text(8,'作者 酷安：Chengp',448,13,22,DS.muted) end
   if app.bttool_log_first~=nil and not RELEASE then
-   text(6,'上次：'..bttool_first_display(app.bttool_log_first),416,14,24,C.muted)
+   text(6,'上次：'..bttool_first_display(app.bttool_log_first),416,14,24,DS.muted)
   end
  elseif app.page=='conv' then
-  -- beta.3 sketch screen 1: arc-top time, friend rows,
-  -- bottom tabs (1 friends / 2 add / 3 settings).
   local ep=chat_ep
   local peer=(ep and ep.peer_name) or '对方'
   local hist=(ep and ep.history) or {}
   local last=hist[#hist]
-  text(1,RELEASE and '环聊' or 'BandChat',48,24,34,C.wxtext)
-  text(2,'我是'..(app.nickname or '小环')..(app.restore_notice and (' · '..app.restore_notice) or (app.role and (app.role=='server' and (app.phone_mode and ' · 手机连接' or ' · 广播端') or ' · 连接端') or ''))
-   ..(app.role=='server' and (' · 配对码'..(app.pair_code or '')) or ''),84,15,26,C.wxmuted)
+  header(RELEASE and '环聊' or 'BandChat',
+   '我是'..(app.nickname or '小环')..(app.role_notice and (' · '..app.role_notice) or (app.restore_notice and (' · '..app.restore_notice) or (app.role and (app.role=='server' and ' · 广播端' or ' · 连接端') or '')))
+   ..(app.role=='server' and (' · 配对码'..(app.pair_code or '')) or ''))
   local linked=(app.role=='server' and app.step>=6)
    or (app.role=='client' and client_session and client_session.phase=='ready')
-  local function open_friend(f)
-   app.group_mode=false
-   if f and f.addr=='phone' and not linked then boot_phone()
-   elseif linked then go('chat')
-   elseif app.role=='server' then boot_step(true,false,app.phone_mode)
-   elseif app.role=='client' then go('client')
-   elseif f and f.addr and f.addr:sub(1,5)~='name:' then boot_client(f)
-   else go('add') end
-  end
   if #app.friends==0 then
    local row=peer..'  '..Chat.preview(last,peer)
    if (app.unread or 0)>0 then row=row..'  ['..app.unread..'未读]' end
-   button(1,row,118,58,function()open_friend(nil)end)
-   text(3,'暂无好友，点下方「添加」用配对码配对',190,15,26,C.wxmuted)
+   button(1,row,112,60,function()open_friend(nil)end,'card')
+   text(3,'暂无好友，点 + 添加配对',186,14,24,DS.muted)
   else
    for i=1,math.min(4,#app.friends) do
     local f=app.friends[i]
-    local state=linked and '已连接' or '已配对'
+    -- beta.18: truthful state. 已连接 only for the live peer;
+    -- everyone else is 未连接 (never a blanket 已配对 for
+    -- records that may just be legacy residue).
+    local is_peer=linked and ((ep and ep.peer_name and ep.peer_name==f.name)
+     or app.known_friend==f)
+    local state=is_peer and '已连接' or '未连接'
     local row=(f.name~='' and f.name or '好友')..'  '..state
-     ..(f.last~='' and ('  '..short(f.last,6)) or '')
+     ..(f.last~='' and (' · '..short(f.last,4)) or '')
     local friend=f
-    button(i,row,116+(i-1)*58,50,function()open_friend(friend)end)
+    button(i,row,112+(i-1)*66,58,function()open_friend(friend)end,'card')
    end
-   text(3,string.format('好友%d · 历史%d条 · 点好友直接聊',#app.friends,#hist),356,15,26,C.wxmuted)
   end
-  if not RELEASE then
-   key(1,'诊断',48,384,56,36,function()
+  if not RELEASE and #app.friends<2 then
+   key(1,'诊断',29,338,72,36,function()
     if not app.role then go('role')
     elseif app.role=='client' then go('client')
     else go('steps') end
-   end)
-   key(2,'日志',108,384,56,36,open_log_page)
+   end,nil,true,15)
+   key(2,'日志',111,338,72,36,open_log_page,nil,true,15)
   end
-  draw_tabs()
+  draw_plus()
+ elseif app.page=='menu' then
+  -- beta.28 menu order: 添加好友 / 群聊 / 设置. 小组件
+  -- lives inside settings now, not as a menu row.
+  header(RELEASE and '环聊' or 'BandChat')
+  button(1,'添加好友',116,64,function()go('add')end,'card')
+  button(2,'群聊',192,64,function()go('group')end,'card')
+  button(3,'设置',268,64,function()go('settings')end,'card')
+  draw_plus()
+ elseif app.page=='widget' then
+  -- beta.17: the beta.16 native probe rebooted the band on
+  -- tap, so the probe entry is REMOVED. beta.24: the legacy
+  -- snapshot button is removed too -- it wrote every friend
+  -- name into widget.txt, so the next app open mis-jumped
+  -- into the first friend's chat. Friend cards here enter
+  -- chat directly and write nothing; only a tap on the real
+  -- system widget writes widget.txt.
+  header('好友小组件','系统小部件 · beta.34')
+  if #app.friends==0 then
+   button(1,'暂无好友',112,58,function()go('add')end,'card')
+  else
+   for i=1,math.min(3,#app.friends) do
+    local f=app.friends[i];local friend=f
+    button(i,(f.name~='' and f.name or '好友')..'  点开聊天',112+(i-1)*66,58,function()
+     app.widget_friend=friend.name
+     open_friend(friend)
+    end,'card')
+   end
+  end
+  text(3,app.widget_note or '重启后先打开环聊恢复小组件',322,14,24,DS.muted)
+  button(4,'注册系统小组件',356,46,function()
+   app.widget_tried=true
+   app.work={idx=0,op=39,key='widget',name='注册系统小组件',attaching=false}
+   app.phase='working'
+   if transport and not transport.closed and app.attached then send_op(39)
+   elseif transport and not transport.closed then
+    app.work.attaching=true;send_op(1)
+   else app.widget_note='请先回表盘重新安装环聊' end
+  end,'primary')
+  text(5,'添加后在系统小部件页点好友',418,14,24,DS.muted)
+  draw_plus()
  elseif app.page=='add' then
-  -- beta.3 sketch screen 3: my pairing code, add-friend code
-  -- input with numeric keypad, bottom tabs. Broadcast start
-  -- lives here too (my code is what the peer types).
-  text(1,'添加好友',44,24,34,C.wxtext)
-  text(2,'我的配对码 '..(app.pair_code or ''),80,20,30,C.wxtext)
+  header('添加好友')
+  panel(1,104,56)
+  text(2,'我的配对码',110,14,22,DS.muted)
+  text(3,app.pair_code or '----',130,26,32,DS.text,nil,nil,'Demibold')
   local half_a=math.floor((width-44)/2)
-  button(1,app.role=='server' and app.step>=6 and not app.phone_mode and '广播中' or '我是广播端',112,42,
-   function()boot_step(true)end,'primary',true,16,half_a)
-  button(6,app.phone_mode and app.step>=6 and '手机广播中' or '手机连接',112,42,
-   function()boot_phone()end,'primary',true,28+half_a,half_a)
-  text(3,'输入对方配对码 '..(app.pair_input=='' and '____' or app.pair_input),162,17,28,C.wxmuted)
-  local digits={'1','2','3','4','5','6','7','8','9','','0','⌫'}
+  if app.role=='server' and app.step>=6 then
+   button(1,'广播中',168,44,function()go('chat')end,'primary',true,16,half_a)
+   button(6,'停止广播',168,44,stop_broadcast,'stop',true,28+half_a,half_a)
+  else
+   button(1,'我是广播端',168,44,function()boot_step(true)end,'primary')
+  end
+  text(4,app.role_notice or (app.role=='server' and app.step>=6
+   and '对方输你的码即可，你不用输'
+   or ('输入对方配对码 '..(app.pair_input=='' and '____' or app.pair_input))),218,14,22,DS.muted)
+  local digits={'1','2','3','4','5','6','7','8','9','','0','删除'}
   for i,d in ipairs(digits) do
    if d~='' then
     local digit=d
     local col=(i-1)%3;local row=math.floor((i-1)/3)
-    key(i,d,34+col*52,196+row*48,46,42,function()
-     if digit=='⌫' then app.pair_input=app.pair_input:sub(1,-2)
+    key(i,d,28+col*56,240+row*40,50,36,function()
+     if digit=='删除' then app.pair_input=app.pair_input:sub(1,-2)
      elseif #app.pair_input<4 then app.pair_input=app.pair_input..digit end
     end,nil,true,18)
    end
   end
   if RELEASE then
-   button(2,'配对连接',392,42,function()
+   button(2,'配对连接',404,32,function()
     if Chat.valid_code(app.pair_input) then boot_client(nil,app.pair_input) end
    end,'primary',Chat.valid_code(app.pair_input))
   else
-   button(2,'配对连接',392,42,function()
+   button(2,'配对连接',404,32,function()
     if Chat.valid_code(app.pair_input) then boot_client(nil,app.pair_input) end
    end,'primary',Chat.valid_code(app.pair_input),16,84)
-   key(13,'手动分步',108,392,84,42,function()boot_step(false)end,nil,true,15)
+   key(13,'手动分步',108,404,84,32,function()boot_step(false)end,nil,true,15)
   end
-  draw_tabs()
+  draw_plus()
  elseif app.page=='settings' then
-  -- beta.3 sketch tab 3: nickname, delete records, group,
-  -- help/about. Delete asks first (confirm page).
-  text(1,'设置',48,24,34,C.wxtext)
-  text(2,'我是'..(app.nickname or '小环'),84,15,26,C.wxmuted)
-  button(1,'昵称：'..(app.nickname or '小环'),116,48,function()
+  header('设置','我是'..(app.nickname or '小环'))
+  button(1,'昵称：'..(app.nickname or '小环'),108,42,function()
    app.edit_target='nickname';app.edit_return='settings'
    app.ime=Ime.new();app.ime.text=app.nickname or ''
    go('ime')
-  end)
-  button(2,'删除当前会话记录',172,48,function()
+  end,'row')
+  button(2,'删除当前会话记录',156,42,function()
    app.confirm_kind='one';go('confirm')
-  end)
-  button(3,'清空全部记录',228,48,function()
+  end,'row')
+  button(3,'清空全部数据',204,42,function()
    app.confirm_kind='all';go('confirm')
-  end)
-  button(4,'群聊',284,48,function()go('group')end)
-  button(5,'使用说明',340,48,function()app.help_return='settings';go('help')end)
-  text(3,'环聊 '..VERSION..' · CoolApk@Chengp',386,13,22,C.wxmuted)
-  text(4,'阶段 '..(app.stage_code or 'S0')..(app.prev_stage and (' · 上次 '..app.prev_stage) or ''),408,13,22,C.wxmuted)
-  draw_tabs()
+  end,'row')
+  button(6,'重置连接状态',252,42,reset_connection,'stop')
+  local half_s=math.floor((width-44)/2)
+  button(5,'小组件',300,40,function()go('widget')end,nil,true,16,half_s)
+  key(20,'使用说明',28+half_s,300,half_s,40,function()app.help_return='settings';go('help')end,nil,true,15)
+  -- beta.28: bottom is version + author; stage code kept
+  -- small underneath for photo diagnosis.
+  text(3,'环聊 '..VERSION,352,13,20,DS.muted)
+  text(4,'作者 酷安：Chengp',374,13,20,DS.muted)
+  text(5,'阶段 '..(app.stage_code or 'S0')..(app.prev_stage and (' · 上次 '..app.prev_stage) or '')..' · 点'..(app.tap_count or 0),396,11,16,DS.muted)
+  draw_plus()
  elseif app.page=='confirm' then
-  text(1,'确认删除',64,24,34,C.wxtext)
-  text(2,app.confirm_kind=='all' and '清空全部聊天记录？' or '删除当前会话记录？',
-   140,18,32,C.wxmuted)
-  text(3,'删除后无法恢复，好友保留',186,15,28,C.wxmuted)
-  local half_c=math.floor((width-44)/2)
-  button(1,'确认删除',280,52,function()
-   delete_records(app.confirm_kind or 'one');go('settings')
-  end,'primary',true,16,half_c)
-  button(2,'取消',280,52,function()go('settings')end,nil,true,28+half_c,half_c)
+  header('确认删除')
+  text(2,app.confirm_kind=='all' and '清空全部数据？' or '删除当前会话记录？',
+   150,17,28,DS.text)
+  text(3,app.confirm_kind=='all'
+   and '好友、聊天记录和会话都会删除'
+   or '删除后无法恢复，好友保留',190,15,26,DS.muted)
+  button(1,app.confirm_kind=='all' and '确认清空' or '确认删除',252,50,function()
+   local kind=app.confirm_kind or 'one'
+   delete_records(kind)
+   if kind=='all' then go('conv') else go('settings') end
+  end,'primary')
+  button(2,'取消',314,50,function()go('settings')end)
+  draw_plus()
  elseif app.page=='group' then
-  -- Group mode foundation: roster from friends, group frames
-  -- (type 6) + host relay logic. Simultaneous multi-device
-  -- connection is NOT hardware-proven yet — labelled as such.
-  text(1,app.group_name or '群聊',52,24,34,C.wxtext)
+  header(app.group_name or '群聊')
   local n=0
   for _ in pairs(app.group_members) do n=n+1 end
-  text(2,'成员'..n..'人 · 点好友加入/移出',90,15,26,C.wxmuted)
+  text(2,'成员'..n..'人 · 点好友加入/移出',80,14,22,DS.muted)
   if #app.friends==0 then
-   text(3,'先添加好友，再建群',150,16,28,C.wxmuted)
+   text(3,'先添加好友，再建群',150,16,28,DS.muted)
   else
    for i=1,math.min(3,#app.friends) do
     local f=app.friends[i]
     local mark=app.group_members[f.name] and '✓ ' or ''
     local friend=f
-    button(i,mark..(f.name~='' and f.name or '好友'),128+(i-1)*62,54,function()
+    button(i,mark..(f.name~='' and f.name or '好友'),112+(i-1)*62,54,function()
      if app.group_members[friend.name] then app.group_members[friend.name]=nil
      else app.group_members[friend.name]=true end
      local names={}
@@ -1818,96 +2787,109 @@ render=function()
      app.session.group=app.group_name or '群聊'
      app.session.members=table.concat(names,',')
      save_session()
-    end)
+    end,'card')
    end
   end
-  text(4,'多台同时连接真机未证',330,14,24,C.wxmuted)
-  text(5,'当前单连接群发，协议已就绪',356,14,24,C.wxmuted)
+  text(4,'多台同时连接真机未证',304,14,22,DS.muted)
+  text(5,'当前单连接群发，协议已就绪',328,14,22,DS.muted)
   local half_g=math.floor((width-44)/2)
-  button(4,'进群聊天',396,48,function()
+  button(4,'进群聊天',368,46,function()
    app.group_mode=true
    if not app.role then go('role')
    elseif app.role=='server' and app.step<6 then boot_step(true)
    else go('chat') end
-  end,'primary',true,16,half_g)
-  button(5,'‹ 返回',396,48,function()go('settings')end,nil,true,28+half_g,half_g)
+  end,'primary')
+  draw_plus()
  elseif app.page=='paircode' then
-  text(1,'输入配对码',52,24,34,C.wxtext)
-  text(2,'对方广播端屏幕上的4位数字',90,15,26,C.wxmuted)
-  text(3,app.pair_input=='' and '____' or app.pair_input,126,30,40,C.wxtext)
-  local digits={'1','2','3','4','5','6','7','8','9','','0','⌫'}
+  header('输入配对码','对方广播端屏幕上的4位数字')
+  text(3,app.pair_input=='' and '____' or app.pair_input,110,32,42,DS.text,nil,nil,'Demibold')
+  local digits={'1','2','3','4','5','6','7','8','9','','0','删除'}
   for i,d in ipairs(digits) do
    if d~='' then
     local digit=d
     local col=(i-1)%3;local row=math.floor((i-1)/3)
-    key(i,d,28+col*56,182+row*58,48,50,function()
-     if digit=='⌫' then app.pair_input=app.pair_input:sub(1,-2)
+    key(i,d,28+col*56,160+row*52,50,46,function()
+     if digit=='删除' then app.pair_input=app.pair_input:sub(1,-2)
      elseif #app.pair_input<4 then app.pair_input=app.pair_input..digit end
-    end)
+    end,nil,true,20)
    end
   end
   local half_p=math.floor((width-44)/2)
-  button(1,'配对连接',428,48,function()
+  button(1,'配对连接',380,46,function()
    if Chat.valid_code(app.pair_input) then boot_client(nil,app.pair_input) end
-  end,'primary',Chat.valid_code(app.pair_input),16,half_p)
-  button(2,'‹ 返回',428,48,function()go('add')end,nil,true,28+half_p,half_p)
+  end,'primary',Chat.valid_code(app.pair_input))
+  draw_plus()
  elseif app.page=='ime' then
-  -- test25 IME page: py mode is a T9 nine-grid (3 cols of
-  -- ~60px keys; QWERTY at 212 wide gives ~17px keys, the
-  -- test24 complaint). Candidate bar: 4 big candidates +
-  -- paging key; association candidates show after a pick.
-  -- EN mode keeps QWERTY for direct letters. Back key sits
-  -- top-left below the arc time, title right of it: no
-  -- overlap with time/title/status rows.
+  -- beta.18 nine-grid T9: recessed input card, candidate
+  -- bar, round nine keys, 中/英·123·空格·删除 row, blue send.
+  -- Dictionary parses lazily on first candidate lookup, so
+  -- opening chat/IME never waits on it.
   local st=app.ime or Ime.new();app.ime=st
-  key(35,'‹ 返回',12,46,64,36,function()
-   go(app.edit_return or (app.edit_target=='nickname' and 'settings' or 'chat'))
-  end,nil,true,15)
-  text(1,app.edit_target=='nickname' and '改昵称' or '打字',80,48,20,30,C.wxtext,80,120)
-  text(2,short(st:display(),16),86,18,28,C.wxtext,16,180)
+  text(1,app.edit_target=='nickname' and '改昵称' or '输入消息',42,20,30,DS.text,nil,nil,'Demibold')
+  panel(1,78,42)
+  text(2,short(st:display(),16),87,17,26,DS.text,28,156)
+  -- beta.28: quick phrases fused into the input page as a
+  -- chip row (tap = send, › rotates). Hidden while composing
+  -- so candidates never compete with same-text phrases.
+  if app.edit_target~='nickname' and st.composing=='' then
+   local pp=app.phrase_page or 0
+   local ppages=math.ceil(#Chat.PHRASES/3)
+   for i=1,3 do
+    local phrase=Chat.PHRASES[pp*3+i]
+    if phrase then
+     local ph=phrase
+     key(20+i,short(ph,3),16+(i-1)*50,126,46,34,function()
+      if chat_ep then
+       if app.group_mode then chat_ep.send_group(ph)
+       else chat_ep.send_text(ph) end
+      end
+      kick_reconnect('phrase')
+      app.ime=Ime.new();go('chat')
+     end,nil,true,13)
+    end
+   end
+   key(24,'›',166,126,30,34,function()
+    app.phrase_page=(pp+1)%ppages end,nil,ppages>1,16)
+  end
   local page_cands,page,pages=st:page_cands(4)
   for i=1,4 do
    local cand=page_cands[i]
    if cand then
     local idx=page*4+i
-    key(i,cand,14+(i-1)*40,120,36,44,function()st:pick(idx)end,nil,true,18)
+    key(i,cand,16+(i-1)*40,166,36,36,function()st:pick(idx)end,nil,true,18)
    end
   end
-  key(5,'›',174,120,24,44,function()st:next_page(4)end,nil,pages>1,18)
-  local half_i=math.floor((width-44)/2)
-  if st.mode=='py' then
-   local grid={{'1，。？','1'},{'2 abc','2'},{'3 def','3'},
-    {'4 ghi','4'},{'5 jkl','5'},{'6 mno','6'},
-    {'7 pqrs','7'},{'8 tuv','8'},{'9 wxyz','9'}}
-   for i,g in ipairs(grid) do
-    local label,digit=g[1],g[2]
-    local col=(i-1)%3;local row=math.floor((i-1)/3)
-    key(5+i,label,14+col*64,172+row*54,58,48,function()
-     if digit=='1' then
-      local punct={'。','，','？','！'}
-      st:commit(punct[(#st.text%4)+1])
-     else st:key(digit) end
-    end,nil,true,16)
-   end
-   key(15,'中/英',14,334,58,48,function()st:toggle()end,nil,true,16)
-   key(16,'空格',78,334,58,48,function()st:space()end,nil,true,16)
-   key(17,'⌫',142,334,58,48,function()st:backspace()end,nil,true,18)
+  key(5,'›',176,166,24,36,function()st:next_page(4)end,nil,pages>1,18)
+  -- beta.18: nine-grid T9 in BOTH modes (user: 改为九键）.
+  -- py: digits compose pinyin candidates; en: same keys
+  -- multi-tap letters. No QWERTY rows at 212 wide.
+  local grid={{'1，。？','1'},{'2 abc','2'},{'3 def','3'},
+   {'4 ghi','4'},{'5 jkl','5'},{'6 mno','6'},
+   {'7 pqrs','7'},{'8 tuv','8'},{'9 wxyz','9'}}
+  for i,g in ipairs(grid) do
+   -- beta.19: 123 mode shows plain digits, taps commit them.
+   local label,digit=st.mode=='num' and g[2] or g[1],g[2]
+   local col=(i-1)%3;local row=math.floor((i-1)/3)
+   key(5+i,label,16+col*62,208+row*48,56,42,function()
+    if digit=='1' and st.mode=='py' then
+     local punct={'。','，','？','！'}
+     st:commit(punct[(#st.text%4)+1])
+    else st:key(digit) end
+   end,nil,true,16)
+  end
+  -- beta.19 bottom row: 中/英 | 123 | 空格（0 in num) | 删除.
+  -- Four 42-wide keys inside the 16..196 content band, so
+  -- 删除 is fully on screen (the old ⌫ glyph rendered blank
+  -- and the key sat at the right edge).
+  key(15,st.mode=='en' and '英' or '中',16,356,42,42,function()st:toggle()end,nil,true,16)
+  key(18,st.mode=='num' and '拼音' or '123',62,356,42,42,function()st:toggle_num()end,nil,true,15)
+  if st.mode=='num' then
+   key(16,'0',108,356,42,42,function()st:key('0')end,nil,true,18)
   else
-   local rows={'qwertyuiop','asdfghjkl','zxcvbnm'}
-   local ki=5
-   for r,row in ipairs(rows) do
-    local kw=math.floor((width-24)/#row)
-    for i=1,#row do
-     ki=ki+1
-     local ch=row:sub(i,i)
-     key(ki,ch,12+(i-1)*kw,172+(r-1)*54,kw-4,48,function()st:key(ch)end)
-    end
-   end
-   key(33,'中/英',14,334,58,48,function()st:toggle()end,nil,true,16)
-   key(34,'空格',78,334,58,48,function()st:space()end,nil,true,16)
-   key(36,'⌫',142,334,58,48,function()st:backspace()end,nil,true,18)
+   key(16,'空格',108,356,42,42,function()st:space()end,nil,true,15)
   end
-  button(1,app.edit_target=='nickname' and '保存昵称' or '发送',398,48,function()
+  key(17,'删除',154,356,42,42,function()st:backspace()end,nil,true,15)
+  button(1,app.edit_target=='nickname' and '保存昵称' or '发送',406,46,function()
    local value=st.text
    if st.composing~='' then st:space();value=st.text end
    if value=='' then return end
@@ -1927,263 +2909,252 @@ render=function()
     app.ime=Ime.new()
     go('chat')
    end
-  end,'primary',true,16,half_i)
-  button(2,'短语',398,48,function()app.phrase_page=0;go('phrases')end,nil,true,28+half_i,half_i)
+  end,'primary',true,16,180)
+  draw_plus()
  elseif app.page=='role' then
-  text(1,'添加好友',52,24,34,C.wxtext)
-  text(2,'广播端显示配对码',96,16,28,C.wxmuted)
-  text(3,'配对码 '..(app.pair_code or ''),128,26,36,C.wxtext)
-  button(1,'我是广播端',182,56,function()boot_step(true)end,'primary')
-  text(4,'连接端输入对方配对码',254,16,28,C.wxmuted)
-  button(2,'我是连接端',290,56,function()app.pair_input='';go('paircode')end,'primary')
-  text(5,'已配对好友在列表点开直连',362,14,24,C.wxmuted)
-  button(3,'‹ 返回',404,48,function()go('add')end)
+  header('添加好友','广播端显示配对码')
+  panel(1,108,56)
+  text(3,'配对码 '..(app.pair_code or ''),120,24,32,DS.text,nil,nil,'Demibold')
+  button(1,'我是广播端',176,50,function()boot_step(true)end,'primary')
+  text(4,'连接端输入对方配对码',238,14,22,DS.muted)
+  button(2,'我是连接端',268,50,function()app.pair_input='';go('paircode')end,'primary')
+  text(5,'已配对好友在列表点开直连',330,14,22,DS.muted)
   if not RELEASE then
-   key(1,'手动分步',16,462,84,40,function()boot_step(false)end)
-   key(2,'手动连接',112,462,84,40,function()boot_client(nil,nil,true)end)
+   key(1,'手动分步',16,440,84,40,function()boot_step(false)end,nil,true,15)
+   key(2,'手动连接',112,440,84,40,function()boot_client(nil,nil,true)end,nil,true,15)
   end
  elseif app.page=='installing' then
-  text(1,RELEASE and '环聊' or 'BandChat',64,24,34)
-  text(2,'正在安装…',120,18,30,C.accent)
-  text(3,(app.install_label or '')..' '..(app.install_pct or 0)..'%',170,16,28,C.muted)
-  place(prog_track,24,230,width-48,14)
+  text(1,RELEASE and '环聊' or 'BandChat',62,28,38,DS.text,nil,nil,'Demibold')
+  text(2,'正在安装…',124,18,30,DS.accent)
+  text(3,(app.install_label or '')..' '..(app.install_pct or 0)..'%',172,16,28,DS.muted)
+  place(prog_track,24,232,width-48,12)
   prog_track:clear_flag(lvgl.FLAG.HIDDEN)
   local fw=math.max(8,math.floor((width-48)*(app.install_pct or 0)/100))
-  place(prog_fill,24,230,fw,14)
+  place(prog_fill,24,232,fw,12)
   prog_fill:clear_flag(lvgl.FLAG.HIDDEN)
-  text(4,'请勿息屏，稍候即可',280,14,24,C.muted)
+  text(4,'请勿息屏，稍候即可',282,14,24,DS.muted)
  elseif app.page=='installed' then
   local ad=app.app_diag or {}
   if RELEASE then
    local ok=app.inject_code=='APP-OK'
-   text(1,ok and '安装成功' or '安装未完成',60,24,34)
-   text(2,ok and '去应用列表打开环聊' or '请重启手环后重新安装',130,17,30,C.accent)
-   text(3,'版本 '..VERSION,190,15,26,C.muted)
-   text(4,'重启后入口消失，回表盘重装',240,15,26,C.muted)
-   button(2,'返回',396,48,function()go('home')end,'primary')
+   text(1,ok and '安装成功' or '安装未完成',62,28,38,DS.text,nil,nil,'Demibold')
+   text(2,ok and '去应用列表打开环聊' or '请重启手环后重新安装',132,17,30,DS.accent)
+   text(3,'版本 '..VERSION,192,15,26,DS.muted)
+   text(4,'重启后入口消失，回表盘重装',242,15,26,DS.muted)
+   -- beta.24: auto widget registration result must be
+   -- readable here, not only inside the app (morning audit:
+   -- list missing + no code = a wasted hardware round).
+   text(5,'小组件 '..(app.widget_code or 'WIDGET-未试')
+    ..(app.widget_diag and (' 总数'..(app.widget_diag.total or 0)) or ''),
+    292,14,26,DS.muted)
   else
-  text(1,'安装结果',60,24,34)
-  text(2,app.inject_code or 'APP-?',110,22,32,C.accent)
-  text(3,string.format('id%d 状态%d patch%d',ad.id or 0,ad.state or 0,ad.patch or 0),152,16,28)
-  text(4,string.format('desc %04x page %04x',(ad.desc or 0)%65536,(ad.page or 0)%65536),184,16,28,C.muted)
-  text(5,string.format('计数器 %d->%d 名表%d rc%d',ad.counter_before or 0,ad.counter_after or 0,ad.names or 0,ad.rc or 0),216,16,28,C.muted)
-  if app.inject_code=='APP-OK' then
-   text(6,'去应用列表打开 BandChat（名字应为 BandChat）',252,15,30,C.accent)
-  elseif app.inject_code=='APP-NOPATCH' then
-   text(6,'入口已注册但未换 Lua 页',252,16,30,C.accent)
-   text(7,'点开可能是 JS 错误页，拍屏',284,15,28,C.muted)
-  else
-   text(6,'注入未完成，拍屏发回',252,16,30,C.accent)
-  end
-  button(1,'查看上次日志',332,48,open_log_page)
-  button(2,'返回安装器',396,48,function()go('home')end,'primary')
-  text(8,string.format('阶段%d 打开%d 上次:%s',ad.stage or 0,ad.open_count or 0,app.prev_boot or '无'),448,14,24,C.muted)
+   text(1,'安装结果',60,26,36,DS.text,nil,nil,'Demibold')
+   text(2,app.inject_code or 'APP-?',110,22,32,DS.accent)
+   text(3,string.format('id%d 状态%d patch%d',ad.id or 0,ad.state or 0,ad.patch or 0),152,16,28)
+   text(4,string.format('desc %04x page %04x',(ad.desc or 0)%65536,(ad.page or 0)%65536),184,16,28,DS.muted)
+   text(5,string.format('计数器 %d->%d 名表%d rc%d',ad.counter_before or 0,ad.counter_after or 0,ad.names or 0,ad.rc or 0),216,16,28,DS.muted)
+   if app.inject_code=='APP-OK' then
+    text(6,'去应用列表打开 BandChat（名字应为 BandChat）',252,15,30,DS.accent)
+   elseif app.inject_code=='APP-NOPATCH' then
+    text(6,'入口已注册但未换 Lua 页',252,16,30,DS.accent)
+    text(7,'点开可能是 JS 错误页，拍屏',284,15,28,DS.muted)
+   else
+    text(6,'注入未完成，拍屏发回',252,16,30,DS.accent)
+   end
+   button(1,'查看上次日志',332,48,open_log_page)
+   text(8,string.format('阶段%d 打开%d 上次:%s',ad.stage or 0,ad.open_count or 0,app.prev_boot or '无'),456,14,24,DS.muted)
   end
  elseif app.page=='help' then
-  button(1,'‹ 返回',44,38,function()go(app.help_return or (BANDCHAT_APP_MODE and 'conv' or 'home'))end,nil,true,20,76)
-  text(1,'说明',86,24,34)
-  text(2,'先点安装到应用列表',164,18,40,C.muted)
-  text(3,RELEASE and '再去应用列表打开环聊' or '再去应用列表打开 BandChat',224,18,40,C.muted)
-  text(4,'添加好友：广播端显示配对码',284,18,40,C.muted)
-  text(5,'手机连接：添加页点手机连接',344,16,40,C.muted)
+  text(1,'说明',42,24,34,DS.text,nil,nil,'Demibold')
+  text(2,'先点安装到应用列表',152,17,36,DS.muted)
+  text(3,RELEASE and '再去应用列表打开环聊' or '再去应用列表打开 BandChat',204,17,36,DS.muted)
+  text(4,'添加好友：广播端显示配对码',256,17,36,DS.muted)
+  text(5,'连接端输对方配对码即可',308,16,36,DS.muted)
   if RELEASE then
-   text(6,'环聊 '..VERSION..' · CoolApk@Chengp',384,13,32,C.muted)
-   text(7,'重启后回表盘重新安装',424,14,32,C.muted)
+   text(6,'环聊 '..VERSION..' · 作者 酷安：Chengp',364,13,28,DS.muted)
+   text(7,'重启后回表盘重新安装',398,14,28,DS.muted)
   else
-   text(6,'a1b2c3d4-e5f6-47ab',384,14,32,C.muted)
-   text(7,'-8c9d-e0f1a2b3c4d5',424,14,32,C.muted)
+   text(6,'a1b2c3d4-e5f6-47ab',364,14,28,DS.muted)
+   text(7,'-8c9d-e0f1a2b3c4d5',398,14,28,DS.muted)
   end
-  -- B'' is abandoned in test9 (CRASH4 §5): bttool cannot be
-  -- started from a watchface — the block is in system()/NSH
-  -- spawning, before bttool ever runs — so there is no B'' button
-  -- and no bttool execution anywhere in this app.
   text(8,'好友点开直连，免二次配对',464,16,32,C.muted)
  elseif app.page=='log' then
-  -- Evidence page (CRASH3 §7.3): large font, one short value per
-  -- line so a photo captures each. Back + refresh are the only
-  -- buttons; everything here is a file read (no worker needed).
-  button(1,'‹ 返回',44,38,function()go(BANDCHAT_APP_MODE and 'conv' or 'home')end,nil,true,20,76)
   local v=app.log_view or {bttool='<无文件>',p2b={},sram=nil}
-  text(1,'上次日志',60,24,34)
-  text(2,'bttool 日志首行：',116,16,28,C.muted)
-  text(3,v.bttool,146,18,28)
+  text(1,'上次日志',42,22,32,DS.text,nil,nil,'Demibold')
+  text(2,'bttool 日志首行：',134,15,26,DS.muted)
+  text(3,v.bttool,162,17,28)
   local tail=v.p2b or {}
   for i=1,3 do
-   text(3+i,tail[i] or '',176+(i-1)*30,16,28,C.muted)
+   text(3+i,tail[i] or '',194+(i-1)*30,15,26,DS.muted)
   end
   if app.diag_lines then
-   text(7,app.diag_lines[1],266,16,28,C.accent)
-   text(8,app.diag_lines[2],296,16,28,C.accent)
+   text(7,app.diag_lines[1],290,15,26,DS.accent)
+   text(8,app.diag_lines[2],320,15,26,DS.accent)
   else
    local gs=app.srv
    if gs and ((gs.rx_count or 0)>0 or (gs.conn_count or 0)>0) then
-    text(7,'连接'..(gs.conn_count or 0)..' 断'..(gs.disc_count or 0)..' 写'..(gs.rx_count or 0)..' len'..(gs.rx_len or 0),266,16,28,C.accent)
-    text(8,short(rx_text(gs),20),296,16,28,C.accent)
+    text(7,'连接'..(gs.conn_count or 0)..' 断'..(gs.disc_count or 0)..' 写'..(gs.rx_count or 0)..' len'..(gs.rx_len or 0),290,15,26,DS.accent)
+    text(8,short(rx_text(gs),20),320,15,26,DS.accent)
    else
-    text(7,string.format('SRAM opaque 0x%08x',v.sram or 0),266,16,28)
-    text(8,'广播 type5 opaque 0x200900d4',296,16,28)
+    text(7,string.format('SRAM opaque 0x%08x',v.sram or 0),290,15,26)
+    text(8,'广播 type5 opaque 0x200900d4',320,15,26)
    end
   end
-  button(2,'刷新',372,48,open_log_page,'primary')
+  button(2,'刷新',380,52,open_log_page,'primary')
  elseif app.page=='client' then
+  -- Connection page: status card + stage diagnostics, one
+  -- photo localizes the break (beta.11 trace kept).
   local cs=client_session
-  text(1,RELEASE and '连接' or '连接端 test25',60,24,34)
+  text(1,RELEASE and '连接' or '连接端 test25',42,20,30,DS.text,nil,nil,'Demibold')
   if not cs then
-   text(2,'未启动',164,18,32,C.muted)
-   button(1,'启动连接端',332,56,boot_client,'primary')
+   text(2,'未启动',160,16,28,DS.muted)
+   button(1,'启动连接端',320,50,boot_client,'primary')
   else
    local devs=client_devices()
-   text(2,'状态：'..(CLIENT_PHASE[cs.phase] or cs.phase),116,16,28,C.accent)
-   text(3,short(cs.message or '',20),146,16,28,C.muted)
-   text(4,string.format('扫描设备%d BandChat%d',#(cs.devices or {}),#devs),176,16,28)
+   panel(1,108,188)
+   text(2,'状态：'..(CLIENT_PHASE[cs.phase] or cs.phase),116,16,26,DS.accent)
+   text(3,short(cs.message or '',20),144,14,24,DS.muted)
+   text(4,string.format('扫描%d BandChat%d 第%d次 重试%d %s',#(cs.devices or {}),#devs,app.scan_tries or 0,cs.retry_count or 0,cs.stage_code or ''),170,13,22)
    if cs.bandchat_service then
-    text(5,string.format('服务C4D5x%d TX h%s 订%d',cs.bandchat_services or 0,cs.bandchat_handle or '-',cs.subscribed and 1 or 0),206,16,28,C.accent)
+    text(5,string.format('C4D5x%d TXh%s CCCDh%s 订%d %s',cs.bandchat_services or 0,cs.bandchat_handle or '-',cs.cccd_handle or '-',cs.subscribed and 1 or 0,cs.stage_code or ''),196,13,22,DS.accent)
    else
-    text(5,'服务 未发现C4D5',206,16,28,C.muted)
+    text(5,'服务 未发现C4D5',196,14,24,DS.muted)
    end
-   text(6,string.format('通知#%d %s',cs.notifications or 0,short(cs.last_notify_text or '',12)),236,16,28)
-   text(7,string.format('已写hello#%d 属性%d',cs.writes or 0,cs.attributes or 0),266,16,28,C.muted)
-   text(8,cs.target and ('目标 '..short(cs.target.name or '',10)..' '..(cs.target.address or ''):sub(-5)) or '先扫描，再点BandChat',296,16,28,C.muted)
+   text(6,string.format('通知#%d %s',cs.notifications or 0,short(cs.last_notify_text or '',12)),222,14,22)
+   text(7,string.format('%s 连接%d 发现%d 属性%d',cs.strategy_name~='' and cs.strategy_name or '待连接',cs.conn_attempt or 0,cs.disc_attempt or 0,cs.attributes or 0),248,13,22,DS.muted)
+   text(8,short(cs.trace_str or '',22),272,12,20,DS.accent)
    if cs.phase=='ready' then
-    button(1,'写 hello',332,48,client_write,'primary',cs.write_handle~=nil)
+    button(1,'写 hello',308,42,client_write,'primary',cs.write_handle~=nil)
     local half=math.floor((width-44)/2)
-    button(4,'进入聊天',392,48,function()go('chat')end,'primary',true,16,half)
-    button(5,'断开连接',392,48,client_disconnect,'stop',true,28+half,half)
+    button(4,'进入聊天',358,42,function()go('chat')end,'primary',true,16,half)
+    button(5,'断开连接',358,42,client_disconnect,'stop',true,28+half,half)
    elseif cs.phase=='scanning' or cs.phase=='scan_stopping' then
-    button(1,'停止扫描',332,48,function()cs.stop_scan()end,'primary',cs.phase=='scanning')
+    button(1,'停止扫描',308,42,function()cs.stop_scan()end,'primary',cs.phase=='scanning')
     for i=1,2 do
      local d=devs[i]
      if d then
       local dev=d
-      button(i+1,'BandChat '..(dev.address or ''):sub(-5)..' '..(dev.rssi or 0),392+(i-1)*52,44,function()client_select(dev)end)
+      button(i+1,'BandChat '..(dev.address or ''):sub(-5)..' '..(dev.rssi or 0),358+(i-1)*40,36,function()client_select(dev)end,'row')
      end
     end
    elseif cs.phase=='idle' then
-    button(1,'扫描 BandChat',332,48,client_scan,'primary')
+    button(1,'扫描 BandChat',308,42,client_scan,'primary')
     for i=1,2 do
      local d=devs[i]
      if d then
       local dev=d
-      button(i+1,'BandChat '..(dev.address or ''):sub(-5)..' '..(dev.rssi or 0),392+(i-1)*52,44,function()client_select(dev)end)
+      button(i+1,'BandChat '..(dev.address or ''):sub(-5)..' '..(dev.rssi or 0),358+(i-1)*40,36,function()client_select(dev)end,'row')
      end
     end
    elseif cs.phase=='failed' or cs.phase=='closed' or cs.phase=='disconnecting' then
-    text(8,'请重启手环后再测',296,16,28,C.accent)
+    text(8,short((cs.trace_str or '')..' 拍此页',22),272,12,20,DS.accent)
+    text(9,'靠近对方重试，仍失败拍此页',320,14,24,DS.muted)
    end
   end
-  button(6,'‹ 返回',44,38,function()go('conv')end,nil,true,20,76)
+  draw_plus()
  elseif app.page=='chat' then
-  -- test22 WeChat-style chat: peer white bubbles left, own green
-  -- right, no avatars, bottom phrase/emoji bar. Last 4
-  -- messages, scrollable; diagnostics one small line.
   app.unread=0
   local ep=chat_ep
   local peer=app.group_mode and (app.group_name or '群聊')
-   or ((ep and ep.peer_name) or '对方')
-  text(1,peer,48,20,30,C.wxtext,96,104)
+   or ((ep and ep.peer_name) or app.chat_peer or '对方')
+  text(1,peer,42,20,30,DS.text,nil,nil,'Demibold')
   local status
   if app.role=='server' then
    local gs=app.srv or {}
    local linked=(gs.conn_state or 0)==1 or app.link_seen or (gs.conn_count or 0)>(gs.disc_count or 0)
-   status=(app.phone_mode and (linked and '手机已连接' or '手机连接广播中') or (linked and '已连接' or '广播中，等待连接'))..' · 我是'..(app.nickname or '')
+   -- beta.27: paired+linked wins over a stale role_notice.
+   -- A reconnect conn_count bump after pairing re-set
+   -- 对方已连接，等待配对 and nothing cleared it (beta.26
+   -- photo: right band paired+chatting, title 等待配对).
+   if ep and ep.paired and linked then
+    status='已连接'..(ep.peer_name and (' · '..ep.peer_name) or '')
+   elseif ep and ep.paired then
+    status=app.role_notice or ('已配对，等待对方重连'
+     ..(ep.peer_name and (' · '..ep.peer_name) or ''))
+   else
+    status=app.role_notice or (linked
+     and ('已连接'..((ep and ep.peer_name) and (' · '..ep.peer_name) or ''))
+     or '广播中，等待对方输码')
+   end
+   status=status..' · 我是'..(app.nickname or '')
     ..' · 码'..(app.pair_code or '')
   else
    local cs=client_session
-   status=((cs and CLIENT_PHASE[cs.phase]) or '未启动')..' · 我是'..(app.nickname or '')
+   if ep and ep.paired and cs and cs.phase=='ready' then
+    status='已连接'..(ep.peer_name and (' · '..ep.peer_name) or '')
+   elseif app.role_notice then status=app.role_notice
+   elseif ep and ep.paired then
+    status='已配对，等待重连'..(ep.peer_name and (' · '..ep.peer_name) or '')
+   elseif cs and cs.phase=='ready' and Chat.valid_code(app.pair_input) then
+    status='已连接，配对确认中'
+   else status=(cs and CLIENT_PHASE[cs.phase]) or '未启动' end
+   status=status..' · 我是'..(app.nickname or '')
   end
   if ep and ep.current then status=status..' · 发送中…' end
-  text(2,short(status,20),84,14,24,C.wxmuted,16,180)
+  text(2,short(status,20),80,13,20,DS.muted,16,180)
   local hist=(ep and ep.history) or {}
-  local scroll=app.chat_scroll or 0
-  local last=#hist-scroll
-  if #hist==0 then text(3,'暂无消息，点短语发送',170,16,28,C.wxmuted) end
-  for row=0,3 do
-   local e=hist[last-3+row]
-   if e then bubble(row+1,e,peer,114+row*50) end
+  -- beta.28: pixel-smooth history. chat_scroll is a pixel
+  -- offset from the newest message; bubbles are placed at
+  -- fractional-pitch positions and clipped at the edges.
+  clamp_scroll()
+  local off=app.chat_scroll or 0
+  if #hist==0 then text(3,'暂无消息，点输入消息发送',170,14,24,DS.muted) end
+  local slot=0
+  for i=#hist,1,-1 do
+   local y=356-(#hist-i)*48+off
+   if y+42<=104 then break end
+   if y<=398 then
+    slot=slot+1
+    if slot<=8 then bubble(slot,hist[i],peer,math.floor(y+0.5)) end
+   end
   end
-  local st=(ep and ep.stats) or {}
-  if RELEASE then text(7,'历史'..#hist..'条',320,13,22,C.wxmuted)
-  else text(7,string.format('帧 发%d 收%d 重发%d 历史%d',st.tx or 0,st.rx or 0,st.retry or 0,#hist),320,13,22,C.wxmuted) end
-  -- Scroll / resend row above the input bar.
-  if ep and ep.has_failed() then
-   key(1,'重发',29,348,48,36,function()ep.resend_failed()end,'primary',true,15)
+  -- beta.28: diagnostics trimmed to history + one counter
+  -- (full stage code stays in settings).
+  if RELEASE then
+   local diag=''
+   if app.role=='server' then
+    diag=' · 邮'..(((app.srv or {}).mailbox_seq or 0)%1000)
+   elseif client_session then
+    diag=' · 轮'..(client_session.poll_rx or 0)
+     ..(client_session.poll_dead and '冷' or '')
+   end
+   text(7,'历史'..#hist..'条'..diag,402,12,16,DS.muted)
   else
-   key(1,'上翻',29,348,48,36,function()app.chat_scroll=math.min((app.chat_scroll or 0)+4,math.max(0,#hist-4))end,nil,#hist>4,15)
+   local st=(ep and ep.stats) or {}
+   text(7,string.format('帧 发%d 收%d 历史%d',st.tx or 0,st.rx or 0,#hist),402,12,16,DS.muted)
   end
-  key(2,'下翻',82,348,48,36,function()app.chat_scroll=math.max(0,(app.chat_scroll or 0)-4)end,nil,scroll>0,15)
-  key(3,'打字',135,348,48,36,function()
-   app.edit_target='chat';app.edit_return='chat';app.ime=app.ime or Ime.new();go('ime')
-  end,nil,true,15)
-  -- Sketch input bar: 快捷语 | input box (tap to type) | SEND.
+  if ep and ep.has_failed() then
+   key(1,'重发',156,400,40,24,function()ep.resend_failed()end,'primary',true,13)
+  end
+  -- beta.28: no input box / 快捷语 row. The big blue bottom
+  -- capsule IS 输入消息 and opens the nine-key page, where
+  -- quick phrases now live as chips above the candidates.
   local draft=(app.ime and app.edit_target=='chat') and app.ime.text or ''
-  button(1,'快捷语',396,46,function()app.phrase_page=0;go('phrases')end,nil,true,16,56)
-  button(2,draft~='' and short(draft,5) or '输入消息…',396,46,function()
+  button(3,draft~='' and short(draft,8) or '输入消息',420,52,function()
    app.edit_target='chat';app.edit_return='chat';app.ime=app.ime or Ime.new();go('ime')
-  end,nil,true,76,72)
-  button(3,'发送',396,46,function()
-   local value=app.ime and app.ime.text or ''
-   if value=='' then
-    app.edit_target='chat';app.edit_return='chat';app.ime=app.ime or Ime.new();go('ime');return
-   end
-   if chat_ep then
-    if app.group_mode then chat_ep.send_group(value)
-    else chat_ep.send_text(value) end
-   end
-   app.ime=Ime.new()
-  end,'primary',true,152,44)
-  button(6,'‹ 返回',44,38,function()go('conv')end,nil,true,12,64)
- elseif app.page=='phrases' then
-  local page=app.phrase_page or 0
-  local per=4
-  local pages=math.ceil(#Chat.PHRASES/per)
-  text(1,'选短语发送',56,22,32,C.wxtext)
-  text(2,string.format('第%d/%d页',page+1,pages),96,15,24,C.wxmuted)
-  for i=1,per do
-   local phrase=Chat.PHRASES[page*per+i]
-   if phrase then
-    local ph=phrase
-    button(i,ph,138+(i-1)*62,52,function()
-     if chat_ep then
-      if app.group_mode then chat_ep.send_group(ph)
-      else chat_ep.send_text(ph) end
-     end
-     go('chat')
-    end)
-   end
-  end
-  local half=math.floor((width-44)/2)
-  button(5,'下一页',398,48,function()app.phrase_page=(page+1)%pages end,nil,true,16,half)
-  button(6,'返回',398,48,function()go('chat')end,nil,true,28+half,half)
+  end,'primary',true,16,180)
+  draw_plus()
  elseif app.page=='steps' then
-  text(1,'分步测试',60,24,34)
+  header('分步测试')
   if app.step==6 then
-   -- test10 GATT status page: connection / write / notify state
-   -- replaces the step lines once broadcasting (7-line budget).
-   -- test11: every line here must fit ONE visual line at font 16
-   -- on the 212-wide pill (~13 CJK / ~24 ASCII chars); test10's
-   -- longer lines wrapped into the next 28-px slot and overlapped
-   -- (2026-12-12 photo). Counts line carries the discriminators:
-   -- read / CCCD subscribe count+value / notify count+rc.
    local gs=app.srv or {}
    local alive_line=nil
    for _,l in ipairs(app.lines) do if l:sub(1,6)=='存活' then alive_line=l end end
-   text(2,'6 广播 type5 已开',116,16,28)
+   panel(1,108,204)
+   text(2,'6 广播 type5 已开',118,15,26)
    local linked=(gs.conn_state or 0)==1 or app.link_seen or (gs.conn_count or 0)>(gs.disc_count or 0)
-   text(3,(linked and '连接：已连接' or '连接：等待手机')..' c'..(gs.conn_count or 0)..' d'..(gs.disc_count or 0),146,16,28,C.accent)
+   text(3,(linked and '连接：已连接' or '连接：等待手机')..' c'..(gs.conn_count or 0)..' d'..(gs.disc_count or 0),146,15,26,DS.accent)
    if (gs.rx_count or 0)>0 then
-    text(4,'写入#'..gs.rx_count..' len'..(gs.rx_len or 0)..' h'..(gs.rx_handle or 0),176,16,28,C.accent)
-    text(5,'文本：'..short(rx_text(gs),12),206,16,28)
-    -- test14: notify result outranks hex (line 8 is diagnostics).
-    text(6,app.notify_line or ('hex '..short(rx_hex(gs),17)),236,16,28,C.muted)
+    text(4,'写入#'..gs.rx_count..' len'..(gs.rx_len or 0)..' h'..(gs.rx_handle or 0),174,15,26,DS.accent)
+    text(5,'文本：'..short(rx_text(gs),12),202,15,26)
+    text(6,app.notify_line or ('hex '..short(rx_hex(gs),17)),230,15,26,DS.muted)
    else
-    text(4,'写入：暂无',176,16,28,C.muted)
-    -- test14: alive/notify lines move here; line 8 is ALWAYS the
-    -- event diagnostic (test13 photo hid 事/末/首 behind 存活）.
-    text(5,app.notify_line or alive_line or '先读再订阅写hello',206,16,28,C.muted)
-    text(6,'peer '..peer_hex(gs),236,16,28,C.muted)
+    text(4,'写入：暂无',174,15,26,DS.muted)
+    text(5,app.notify_line or alive_line or '先读再订阅写hello',202,15,26,DS.muted)
+    text(6,'peer '..peer_hex(gs),230,15,26,DS.muted)
    end
-   text(7,string.format('读%d订%d/%d通%d外%dh%d其%d',gs.read_count or 0,gs.cccd_count or 0,gs.cccd_val or 0,gs.notify_count or 0,gs.foreign_count or 0,gs.rx_handle or 0,gs.other_count or 0),266,16,28,C.muted)
-   text(8,string.format('事%d 末%d 首%04x 链%s %s',(gs.evt_total or 0),(gs.last_evt or 0),(gs.diag_first or 0)%65536,chain_text(gs),app.install_tag or ''),296,16,28,C.accent)
+   text(7,string.format('读%d订%d/%d通%d外%dh%d其%d',gs.read_count or 0,gs.cccd_count or 0,gs.cccd_val or 0,gs.notify_count or 0,gs.foreign_count or 0,gs.rx_handle or 0,gs.other_count or 0),258,14,24,DS.muted)
+   text(8,string.format('事%d 末%d 首%04x 链%s %s',(gs.evt_total or 0),(gs.last_evt or 0),(gs.diag_first or 0)%65536,chain_text(gs),app.install_tag or ''),284,14,24,DS.accent)
    local adv_running6=(app.srv and app.srv.adv_running==1 and (app.srv.adv_ptr or 0)~=0)
    button(1,'检查存活',332,44,check_alive,'primary',adv_running6==true)
    local half6=math.floor((width-44)/2)
@@ -2191,50 +3162,33 @@ render=function()
    button(5,'进入聊天',384,44,function()chat_hello_once();go('chat')end,'primary',adv_running6==true,28+half6,half6)
   else
    for i,line in ipairs(app.lines) do
-    if i<=7 then text(i+1,line,116+(i-1)*30,16,28) end
+    if i<=7 then text(i+1,line,116+(i-1)*30,15,26) end
    end
    if app.step==5 then
-    -- test10: type 5 is the formal broadcast; type 0 (A'') is
-    -- proven invisible on air and is no longer offered.
     button(1,'下一步：'..STEPS[6].name,332,44,next_step,'primary')
    elseif app.step<6 then
-    button(1,'下一步：'..STEPS[app.step+1].name,380,48,next_step,'primary')
+    button(1,'下一步：'..STEPS[app.step+1].name,380,50,next_step,'primary')
    end
   end
-  -- §7 fix: gate the stop button on the pointer, not just the flag.
-  -- button() treats nil as enabled, and adv_running is nil when
-  -- app.srv is nil (fresh boot after a reboot) — the old code left
-  -- 停止广播 tappable with nothing advertising, and the tap returned
-  -- the bare 'IPC68 失败 rc=-22'. Pass an explicit boolean; do NOT
-  -- change button()'s nil-means-enabled semantics globally.
   local adv_running=(app.srv and app.srv.adv_running==1 and (app.srv.adv_ptr or 0)~=0)
   local half=math.floor((width-44)/2)
-  button(2,'停止广播',440,48,stop_adv,'stop',adv_running==true,28+half,half)
-  button(3,'返回',440,48,function()go('conv')end,nil,true,16,half)
+  button(2,'停止广播',440,48,stop_adv,'stop',adv_running==true)
  elseif app.page=='running' then
   local w=app.work
   if RELEASE then
-   text(1,'正在连接…',164,24,40)
-   text(2,'请稍候',234,18,32,C.muted)
+   text(1,'正在连接…',170,24,38,DS.text,nil,nil,'Demibold')
+   text(2,'请稍候',226,16,28,DS.muted)
   elseif app.phase=='starting' then
-   text(1,'正在启动 BLE…',164,24,40)
-   text(2,'第 1 步 / 共 6 步',234,18,32,C.muted)
+   text(1,'正在启动 BLE…',170,24,38,DS.text,nil,nil,'Demibold')
+   text(2,'第 1 步 / 共 6 步',226,16,28,DS.muted)
   else
-   text(1,'正在'..(w and w.name or '')..'…',164,24,40)
-   text(2,'第 '..(w and w.idx or 0)..' 步 / 共 6 步',234,18,32,C.muted)
+   text(1,'正在'..(w and w.name or '')..'…',170,24,38,DS.text,nil,nil,'Demibold')
+   text(2,'第 '..(w and w.idx or 0)..' 步 / 共 6 步',226,16,28,DS.muted)
   end
-  text(3,'请勿灭屏',344,16,28,C.accent)
+  text(3,'请勿灭屏',320,15,26,DS.accent)
  elseif app.page=='problem' then
-  button(1,'‹ 返回',44,38,function()go(BANDCHAT_APP_MODE and 'conv' or 'home')end,nil,true,20,76)
   if RELEASE then
-   -- beta.3: one generic 操作未完成 hid every cause (beta.2
-   -- photo). Map the internal code to a distinct friendly
-   -- title/message; codes themselves stay hidden.
    local code=app.problem_code or ''
-   -- beta.4: 对方未响应 is only for the client role waiting on
-   -- a peer. Broadcast start needs no peer, so its failures
-   -- (step rc, Lua throw, start failure) must never map there
-   -- (beta.3 photo: 点我是广播端就报对方未响应).
    local title,msg
    if app.role=='client' then
     title,msg='对方未响应','请靠近对方后重试'
@@ -2251,30 +3205,39 @@ render=function()
      or code:find('OWNER',1,true)
      or code:find('LOCK',1,true) or code:find('ATTACH',1,true)
      or (app.problem_title or ''):find('重启',1,true) then
-    title,msg='需要重启恢复','请重启手环后重新打开'
+    title,msg='启动未完成','可返回重试；仍不行请重启手环'
    end
-   text(1,title,164,24,40)
-   text(2,msg,234,16,64,C.muted)
-   text(3,'阶段 '..(app.stage_code or 'E1'),306,14,24,C.muted)
-   button(2,'返回',372,56,function()go(BANDCHAT_APP_MODE and 'conv' or 'home')end,'primary')
+   text(1,title,150,22,34,DS.text,nil,nil,'Demibold')
+   text(2,msg,222,15,56,DS.muted)
+   -- beta.25: the graded code rides the stage line (E1 alone
+   -- localized nothing in the beta.24 photo), and the page
+   -- always has a visible exit + retry, never a dead end.
+   text(3,'阶段 '..(app.stage_code or 'E1')
+    ..(code~='' and (' · '..code) or ''),292,13,22,DS.muted)
+   button(1,'返回好友',356,48,function()
+    app.error_frozen=nil;app.restore_silent=false
+    go(BANDCHAT_APP_MODE and 'conv' or 'home')
+   end,'primary')
+   button(2,'重试',416,48,function()
+    app.error_frozen=nil;app.restore_silent=false
+    app.role_notice='已恢复，可重新广播或连接'
+    go(BANDCHAT_APP_MODE and 'conv' or 'home')
+   end)
   else
-  text(1,app.problem_title or '测试失败',164,24,40)
-  text(2,app.problem_message or '靠近后重试',234,18,64,C.muted)
-  -- test9b: a codeless error shows its raw text (two 24-char lines,
-  -- from memory — the file may be empty) instead of nothing; a
-  -- failed log write is named instead of the misleading '见 …log'.
-  local logline=app.log_failed and '日志写失败（/tmp 不可写）' or '见 /tmp/p2b-test.log'
-  if app.problem_code then
-   text(3,'代码 '..app.problem_code,306,14,24,C.muted)
-   text(4,logline,338,14,24,C.muted)
-  elseif app.problem_raw1 and app.problem_raw1~='' then
-   text(3,app.problem_raw1,306,14,24,C.muted)
-   if app.problem_raw2 and app.problem_raw2~='' then text(4,app.problem_raw2,338,14,24,C.muted)
-   else text(4,logline,338,14,24,C.muted) end
-  else
-   text(4,logline,338,14,24,C.muted)
-  end
-  button(2,'再测一次',372,56,function()if BANDCHAT_APP_MODE and transport then go(app.role=='client' and 'client' or 'steps') else go(BANDCHAT_APP_MODE and 'conv' or 'home') end end,'primary')
+   text(1,app.problem_title or '测试失败',150,22,34,DS.text,nil,nil,'Demibold')
+   text(2,app.problem_message or '靠近后重试',222,16,56,DS.muted)
+   local logline=app.log_failed and '日志写失败（/tmp 不可写）' or '见 /tmp/p2b-test.log'
+   if app.problem_code then
+    text(3,'代码 '..app.problem_code,292,13,22,DS.muted)
+    text(4,logline,320,13,22,DS.muted)
+   elseif app.problem_raw1 and app.problem_raw1~='' then
+    text(3,app.problem_raw1,292,13,22,DS.muted)
+    if app.problem_raw2 and app.problem_raw2~='' then text(4,app.problem_raw2,320,13,22,DS.muted)
+    else text(4,logline,320,13,22,DS.muted) end
+   else
+    text(4,logline,320,13,22,DS.muted)
+   end
+   button(2,'再测一次',356,54,function()if BANDCHAT_APP_MODE and transport then go(app.role=='client' and 'client' or 'steps') else go(BANDCHAT_APP_MODE and 'conv' or 'home') end end,'primary')
   end
  end
 end
@@ -2289,12 +3252,12 @@ local function render_sig()
  local function add(v)parts[#parts+1]=tostring(v or '')end
  add(app.page);add(app.phase);add(app.step);add(app.role)
  add(app.nickname);add(app.pair_code);add(app.pair_input);add(app.phone_mode and 1 or 0)
- add(app.unread);add(app.chat_scroll);add(app.phrase_page)
+ add(app.unread);add(app.chat_scroll);add(app.phrase_page);add(app.tap_count);add(app.chat_peer)
  add(app.edit_target);add(app.group_mode and 1 or 0);add(#hist)
  add(ep and ep.peer_name);add(ep and ep.current and 1 or 0)
  add(app.inject_code);add(app.problem_title);add(app.notify_line)
  add(app.confirm_kind);add(app.records_cleared);add(app.stage_code);add(app.prev_stage);add(app.restore_notice)
- add(app.link_seen and 1 or 0);add(app.attached and 1 or 0)
+ add(app.link_seen and 1 or 0);add(app.attached and 1 or 0);add(app.role_notice);add(ep and ep.paired and 1 or 0)
  add(clock_text())
  for i=math.max(1,#hist-3),#hist do
   local e=hist[i];parts[#parts+1]=e.dir..e.text..(e.state or '') end
@@ -2305,11 +3268,11 @@ local function render_sig()
  if gs then parts[#parts+1]=table.concat({gs.conn_count or 0,
   gs.disc_count or 0,gs.rx_count or 0,gs.read_count or 0,
   gs.cccd_count or 0,gs.cccd_val or 0,gs.notify_count or 0,
-  gs.conn_state or 0,gs.adv_running or 0},'/') end
+  gs.conn_state or 0,gs.adv_running or 0,gs.mailbox_seq or 0,gs.mailbox_resp or 0},'/') end
  local cs=client_session
  if cs then parts[#parts+1]=table.concat({cs.phase or '',
   cs.message or '',#(cs.devices or {}),cs.notifications or 0,
-  cs.writes or 0,cs.subscribed and 1 or 0},'/') end
+  cs.writes or 0,cs.subscribed and 1 or 0,cs.cccd_handle or 0,cs.stage_code or '',cs.attributes or 0,cs.poll_rx or 0,cs.poll_dead and 1 or 0},'/') end
  if app.ime then parts[#parts+1]=app.ime.mode..app.ime:display() end
  if app.work then parts[#parts+1]=app.work.key..(app.work.idx or 0) end
  parts[#parts+1]=#(app.lines or {})..':'..((app.lines or {})[#(app.lines or {})] or '')
@@ -2331,6 +3294,14 @@ local function update()
  if app.error_frozen then return end
  -- Test9 alive clock: one tick per update() call (250 ms timer).
  app.ticks=(app.ticks or 0)+1
+ -- beta.33: widget recovery retry. App-open/wake attempts
+ -- can lose to a busy phase, a closed transport or an
+ -- attach failure; keep retrying every ~5 s until op39
+ -- has really succeeded once this session.
+ if BANDCHAT_APP_MODE and not app.widget_refreshed
+   and (app.ticks%20)==0 then
+  try_widget_reregister()
+ end
  -- Deferred session restore: first screen renders before the
  -- synchronous resident boot, so opening the app is instant.
  if app.pending_restore then
@@ -2364,6 +3335,19 @@ local function update()
   if not transport then render_maybe();return end
   if app.role=='client' and client_session then
    local prev_phase=client_session.phase
+   -- beta.26: mailbox poll ~1 Hz on the ready link (session
+   -- bounds it: idle queue only, 3 s timeout, stops after 3
+   -- consecutive failures). This is the PAIR-T fallback that
+   -- pulls accept/ack/message frames when notify dispatch
+   -- never fires; chat ack-wait is exactly when it must run.
+   -- beta.27: poll at 2 Hz (also the link keepalive traffic)
+   -- and pace server mailbox frames at 1 Hz, so every frame
+   -- is visible to at least one poll before the single-slot
+   -- mailbox is overwritten by the next ack/message.
+   if (app.ticks%2)==0 and client_session.poll_mailbox then
+    client_session.poll_mailbox()
+   end
+   pump_client_tx()
    -- Same poll diet on the client path once connected+idle.
    if client_session.phase=='ready' and not client_session.op
       and not (chat_ep and chat_ep.current) and (app.ticks%2)==1 then
@@ -2372,19 +3356,41 @@ local function update()
    end
    client_session.tick()
    if client_session.phase=='ready' and prev_phase~='ready' then
-    chat_hello_once()
-    -- New pairing: send the typed code once. Known friends
-    -- skip this entirely (no second pairing).
-    if Chat.valid_code(app.pair_input) and not app.pair_sent then
-     app.pair_sent=true
-     if chat_ep then chat_ep.pair_request(app.pair_input) end
+    if app.link_ready_once then
+     -- Reconnect: fresh hello + re-queue failed bubbles.
+     app.hello_sent=false;app.role_notice=nil
+     if chat_ep and chat_ep.resend_all_failed then
+      local n=chat_ep.resend_all_failed()
+      if n>0 then log('resent '..n..' failed after reconnect') end
+     end
     end
-    set_stage('OK')
+    app.link_ready_once=true
+    -- New pairing: pair_request FIRST (it carries our nickname);
+    -- hello also uses seq 0 and queued ahead it delayed/confused
+    -- the handshake. Known friends skip pairing, hello only.
+    if Chat.valid_code(app.pair_input) and not app.pair_sent then
+     app.pair_sent=true;app.pair_tries=1
+     app.pair_deadline=(app.ticks or 0)+40
+     set_stage('PAIR')
+     if chat_ep then chat_ep.pair_request(app.pair_input) end
+    else
+     chat_hello_once();set_stage('OK')
+    end
     if app.restore_silent then app.restore_silent=false;go('conv')
     else go('chat') end
    end
    -- Simplified connect: auto-scan, auto-select the known
    -- friend by address (or any BandChat for a new pairing).
+   -- beta.9 scan retry: one 10 s scan that started before
+   -- the peer began broadcasting (or while this band was
+   -- itself restored into broadcast) found nothing and never
+   -- rescanned — 搜不到 on hardware. Rescan bounded x6 with
+   -- a short gap; a scan stuck past ~20 s is stopped first.
+   if app.auto_client and client_session.phase=='scanning'
+     and (app.ticks or 0)-(app.scan_since or 0)>80
+     and #client_devices()==0 then
+    client_session.stop_scan()
+   end
    if app.auto_client and (client_session.phase=='idle'
      or client_session.phase=='scanning')
      and not client_session.op and not app.client_pending then
@@ -2394,14 +3400,70 @@ local function update()
        and d.address==app.known_friend.addr then match=d end
     end
     if match then client_select(match)
-    elseif client_session.phase=='idle' and not app.auto_scanned then
-     app.auto_scanned=true;client_scan()
+    elseif client_session.phase=='idle'
+      and (app.scan_tries or 0)<6
+      and (app.ticks or 0)>=(app.scan_next or 0) then
+     app.auto_scanned=true
+     app.scan_tries=(app.scan_tries or 0)+1
+     app.scan_since=app.ticks or 0
+     app.scan_next=(app.ticks or 0)+48
+     set_stage('SCAN')
+     client_scan()
     elseif client_session.phase=='scanning' and #client_devices()>0
       and not app.known_friend then
      client_select(client_devices()[1])
+    elseif client_session.phase=='idle' and (app.scan_tries or 0)>=6
+      and #client_devices()==0 then
+     -- beta.27: retry cycles forever with a pause; a peer
+     -- that comes back (wake/re-advertise) is picked up
+     -- without the user tapping anything.
+     if (app.ticks or 0)>=(app.scan_next or 0)+240 then
+      app.scan_tries=0;app.scan_next=app.ticks or 0
+      app.role_notice='自动重连中 RECON'
+     else
+      app.role_notice='未搜到对方，自动重连中 RECON'
+     end
+     set_stage('SCAN')
     end
    end
    if chat_ep then chat_ep.tick() end
+   -- beta.8: no pair-accept within ~10 s -> resend the request
+   -- (bounded x3). A lost frame must not read as 对方没反应.
+   -- beta.13: beta.12 escalated the connect strategy here
+   -- (direct -> UUID -> full discovery) and hardware regressed
+   -- to CONN-107, worse than beta.11's one-way link. The direct
+   -- path stays pinned; only the pair request is resent on the
+   -- same link, then a stage-coded notice. The broadcast end
+   -- never auto-exits broadcast here either: peer disconnect
+   -- re-advertises (readv), only 停止广播/重置 clear the role.
+   if client_session.phase=='ready' and app.pair_sent
+     and chat_ep and not chat_ep.paired
+     and (app.ticks or 0)>=(app.pair_deadline or 0) then
+    if (app.pair_tries or 0)<3 then
+     app.pair_tries=(app.pair_tries or 0)+1
+     app.pair_deadline=(app.ticks or 0)+40
+     log('pair request resend '..app.pair_tries)
+     -- beta.25: zero notifies received means the local notify
+     -- dispatch may never have armed (beta.24 订write验 收0);
+     -- re-arm on the same link ahead of the resent pair frame.
+     if client_session.notifications==0
+       and (client_session.poll_rx or 0)==0
+       and client_session.rearm then
+      client_session.rearm()
+     end
+     chat_ep.pair_request(app.pair_input)
+    else
+     app.pair_deadline=(app.ticks or 0)+100000
+     app.role_notice='配对未确认 PAIR-T，确认对方在广播后重试'
+     set_stage('PAIR')
+    end
+   end
+   if (client_session.phase=='failed' or client_session.phase=='closed')
+     and app.auto_client
+     and (app.ticks or 0)>=(app.reconnect_at or 0) then
+    app.reconnect_at=(app.ticks or 0)+40
+    kick_reconnect('failed-session')
+   end
    if client_session.phase=='idle' and app.client_pending and not client_session.op then
     local d=app.client_pending;app.client_pending=nil
     client_session.devices={d};client_session.selected=1
@@ -2415,7 +3477,7 @@ local function update()
   -- heartbeat watchdog allows 5 s and serving never closes.
   if app.phase=='idle' and not transport.pending and #chat_tx==0
      and not (chat_ep and chat_ep.current)
-     and (app.ticks%4)~=0 then
+     and (app.ticks%(app.link_seen and 2 or 4))~=0 then
    if chat_ep then chat_ep.tick() end
    render_maybe();return
   end
@@ -2496,6 +3558,11 @@ local function update()
      app.attach_retries=(app.attach_retries or 0)+1
      log('attach rc='..r.completed.rc..' retry '..app.attach_retries)
      app.attached=false;send_op(1)
+    elseif w.background then
+     -- beta.30: background widget re-register failure is a
+     -- note, never a problem page over the user's page.
+     app.phase='idle';app.work=nil;app.widget_refreshing=false
+     app.widget_note='小组件恢复失败 WIDGET-ATTACH'..r.completed.rc
     else
      app.phase='idle';app.work=nil
      app.problem_title='附加失败';app.problem_message='工作线程未就绪 attach 失败 rc='..r.completed.rc
@@ -2507,8 +3574,13 @@ local function update()
    elseif os.time()>app.deadline then
     local name=w.name
     app.phase='idle';app.work=nil
-    app.problem_title=name..' 超时';app.problem_message='工作线程未响应，需重启手环'
-    app.problem_code=(STEP_CODE[w.key] or 'STEP')..'-TIMEOUT';go('problem')
+    if w.background then
+     app.widget_refreshing=false
+     app.widget_note='小组件恢复超时 WIDGET-TIMEOUT'
+    else
+     app.problem_title=name..' 超时';app.problem_message='工作线程未响应，需重启手环'
+     app.problem_code=(STEP_CODE[w.key] or 'STEP')..'-TIMEOUT';go('problem')
+    end
    end
   end
   -- test10: while broadcasting, poll the srv block each tick so
@@ -2520,12 +3592,35 @@ local function update()
     local old=app.srv or {}
     if (bs.conn_count or 0)~=(old.conn_count or 0) then
      app.conn_since=app.ticks;app.last_event='connect';app.link_seen=true
+     app.srv_activity=app.ticks
+     if not (chat_ep and chat_ep.paired) then
+      app.role_notice='对方已连接，等待配对'
+      if not app.phone_mode then set_stage('PAIR') end
+     else
+      app.role_notice=nil;set_stage('OK');app.hello_sent=false
+      if chat_ep and chat_ep.resend_all_failed then
+       local n=chat_ep.resend_all_failed()
+       if n>0 then log('server resent '..n..' failed on reconnect') end
+      end
+     end
      log('gatt connect count='..bs.conn_count..' peer='..peer_hex(bs)) end
     if (bs.disc_count or 0)~=(old.disc_count or 0) then
      app.last_event='disconnect';app.link_seen=false
-     log('gatt disconnect count='..bs.disc_count..' peer='..peer_hex(bs)) end
+     log('gatt disconnect count='..bs.disc_count..' peer='..peer_hex(bs))
+     -- beta.11: peer left (or died mid-discovery, DISC-107 on
+     -- the other band). The advertiser may be dead in
+     -- bluetoothd while adv_running still reads 1, leaving
+     -- this band unconnectable (无法接受好友). Re-advertise
+     -- on the same registration; show why pairing stalled.
+     if app.role=='server' and app.step>=6 then
+      app.readv=true
+      app.role_notice=string.format('对方断开，等待重连 PAIR-DISC c%d d%d',
+       bs.conn_count or 0,bs.disc_count or 0)
+      set_stage('PAIR')
+     end
+    end
     if (bs.rx_count or 0)~=(old.rx_count or 0) then
-     app.last_event='write';app.link_seen=true
+     app.last_event='write';app.link_seen=true;app.srv_activity=app.ticks
      log('gatt write count='..bs.rx_count..' len='..(bs.rx_len or 0)..' handle='..(bs.rx_handle or 0)..' arg='..(bs.rx_arg or 0)..' text='..rx_text(bs)..' hex='..rx_hex(bs)..' peer='..peer_hex(bs))
      -- test20: TX writes may be chat frames (handle 1 only;
      -- CCCD writes are handle 2). Non-frames are ignored by parse.
@@ -2539,10 +3634,10 @@ local function update()
      end
     end
     if (bs.read_count or 0)~=(old.read_count or 0) then
-     app.last_event='read';app.link_seen=true
+     app.last_event='read';app.link_seen=true;app.srv_activity=app.ticks
      log('gatt read count='..bs.read_count..' handle='..(bs.read_handle or 0)..' peer='..peer_hex(bs)) end
     if (bs.cccd_count or 0)~=(old.cccd_count or 0) then
-     app.last_event='cccd';app.link_seen=true
+     app.last_event='cccd';app.link_seen=true;app.srv_activity=app.ticks
      log('gatt cccd count='..bs.cccd_count..' val='..(bs.cccd_val or 0)..' peer='..peer_hex(bs)) end
     app.srv=bs
     -- Periodic alive log (30 s) while broadcasting: hardware
@@ -2563,9 +3658,38 @@ local function update()
   end
   -- test20 server chat: tick the endpoint (ack timeout/retry)
   -- and pump one queued frame as op 37 while broadcasting.
+  if app.role=='server' and app.readv and app.phase=='idle'
+    and not app.work and transport and not transport.closed
+    and not transport.pending then
+   app.readv=false
+   app.work={idx=6,op=35,key='readv',name='恢复广播',attaching=false}
+   if not app.attached then app.work.attaching=true;send_op(1)
+   else send_op(35) end
+   app.phase='working'
+  end
+  -- beta.27 server watchdog: a paired/linked peer that goes
+  -- silent (screen off, supervision drop without a disc
+  -- event) leaves a dead advertiser; re-advertise on the
+  -- same registration so the client auto-reconnect lands.
+  -- Client mailbox polls increment read_count ~2 Hz while
+  -- alive, so 45 s of no rx/read/cccd change means gone.
+  if app.role=='server' and app.step>=6 and app.link_seen
+    and app.srv_activity
+    and (app.ticks or 0)-app.srv_activity>180
+    and (app.ticks or 0)-(app.last_readv or -999)>240 then
+   app.last_readv=app.ticks or 0;app.readv=true;app.link_seen=false
+   app.role_notice='对方无响应，已恢复广播等待重连'
+   log('server watchdog: peer silent, re-advertise')
+  end
   if app.role=='server' and chat_ep then
    chat_ep.tick()
-   if app.phase=='idle' and app.step==6 and #chat_tx>0 and transport and not transport.closed and not transport.pending then
+   -- beta.27 mailbox pacing: one op37 frame per second max.
+   -- The mailbox is single-slot; ack+accept/message bursts
+   -- overwrote each other before the client's poll saw them.
+   if app.phase=='idle' and app.step==6 and #chat_tx>0
+     and (app.ticks or 0)-(app.last_chat_tx or -99)>=4
+     and transport and not transport.closed and not transport.pending then
+    app.last_chat_tx=app.ticks or 0
     local frame=table.remove(chat_tx,1)
     app.work={idx=0,op=37,key='chatnotify',name='聊天通知',attaching=false,data=frame}
     if not app.attached then app.work.attaching=true;send_op(1)
@@ -2575,7 +3699,17 @@ local function update()
   end
   render_maybe()
  end)
- if not ok then
+ if ok then
+  if (app.ticks or 0)%240==0 then app.ui_errors=0;app.poll_errors=0 end
+  -- beta.20: incremental GC while idle keeps long sessions flat.
+  if (app.ticks or 0)%120==0 and collectgarbage then
+   pcall(collectgarbage,'step',64) end
+ else
+  app.poll_errors=(app.poll_errors or 0)+1
+  log('poll error '..app.poll_errors..': '..tostring(err))
+  if app.poll_errors<3 and BANDCHAT_APP_MODE then
+   recover_to_conv();return
+  end
   if transport then pcall(transport.close) end
   -- test9c: every error inside update()'s pcall is a poll-phase
   -- error (poll() itself, or handling its result in finish_step /
@@ -2593,7 +3727,24 @@ local function close()
  if client_session then pcall(client_session.close) elseif transport then pcall(transport.close) end
  if timer then local t=timer;timer=nil;t:delete()end
 end
+if lvgl.EVENT.PRESSED then root:onevent(lvgl.EVENT.PRESSED,swipe_begin) end
+if lvgl.EVENT.PRESSING then root:onevent(lvgl.EVENT.PRESSING,swipe_pressing) end
+if lvgl.EVENT.RELEASED then root:onevent(lvgl.EVENT.RELEASED,swipe_end) end
 if lvgl.EVENT.DELETE then root:onevent(lvgl.EVENT.DELETE,close)end
+-- beta.16 right-swipe = back one menu level. Guarded: only
+-- wired when the firmware binding exposes GESTURE + indev
+-- direction; raw-touch swipe above is the primary path.
+if lvgl.EVENT.GESTURE and lvgl.indev then
+ root:onevent(lvgl.EVENT.GESTURE,function()
+  local ok,dir=pcall(function()
+   local dev=lvgl.indev.get_act()
+   return dev and dev.get_gesture_dir and dev:get_gesture_dir()
+  end)
+  if ok and (dir==2 or dir==3 or dir=='RIGHT' or dir=='right') then
+   protect(go_back)
+  end
+ end)
+end
 -- Singleton guard: if a previous instance of this chunk is
 -- still alive in the same Lua state (page lifecycle patched to
 -- noop can skip DELETE), stop its timer so two instances do
@@ -2614,7 +3765,21 @@ local function visibility_changed()
   if transport then pcall(transport.close)end
   show_error(err)
  end
- if active then if timer then timer:resume()end;update()end
+ if active then
+  -- beta.20: after screen-off wake, a dead advertiser self-heals.
+  if app.role=='server' and app.step>=6 and app.srv
+    and app.srv.adv_running~=1 then app.readv=true end
+  if app.role=='server' and app.step>=6 and chat_ep and chat_ep.paired
+    and app.srv_activity
+    and (app.ticks or 0)-app.srv_activity>180 then
+   app.readv=true;app.link_seen=false
+   app.role_notice='对方无响应，已恢复广播等待重连'
+  end
+  if app.role=='client' then kick_reconnect('wake') end
+  -- beta.30: wake/reopen also refreshes the widget
+  -- registration while the transport is alive.
+  if BANDCHAT_APP_MODE then try_widget_reregister() end
+  if timer then timer:resume()end;update()end
 end
 if lvgl.EVENT.SCREEN_UNLOADED and lvgl.EVENT.SCREEN_LOADED then
  root:onevent(lvgl.EVENT.SCREEN_UNLOADED,function()visible=false;visibility_changed()end)
@@ -2639,8 +3804,13 @@ end
 -- only the missing steps. Client with a known friend: auto
 -- scan/connect by address, no pairing code again.
 if BANDCHAT_APP_MODE and app.session.role=='server' then
- app.restore_silent=true;set_stage('R1')
- app.pending_restore=function() boot_step(true,true) end
+ -- beta.9: a remembered broadcast role must not auto-enter
+ -- the broadcast lock on open/reboot (both bands restored
+ -- into broadcast and could not exit, 2026-12-17 photo).
+ -- Remember the role for friend-tap reconnect; broadcasting
+ -- starts only on an explicit tap, and 停止广播/重置连接
+ -- 状态 always exit it.
+ app.role='server'
 elseif BANDCHAT_APP_MODE and app.session.role=='client'
   and app.session.friend_addr then
  local f=Chat.friend_find(app.friends,app.session.friend_addr)
@@ -2648,6 +3818,28 @@ elseif BANDCHAT_APP_MODE and app.session.role=='client'
  app.pending_restore=function()
   boot_client(f or {addr=app.session.friend_addr,name=app.session.paired_name or ''},nil,nil,true)
  end
+end
+-- beta.23: widget tap wrote widget.txt; jump into that chat.
+-- beta.24: the name is %-escaped (same scheme as friends.txt),
+-- so names containing %/tab/newline still match exactly.
+if BANDCHAT_APP_MODE then
+ local raw=adapter.read('/data/bandchat/widget.txt')
+ local picked=raw and raw:match('^([^\n]+)')
+ if picked and picked~='' then
+  adapter.write('/data/bandchat/widget.txt','')
+  picked=(picked:gsub('%%(%x%x)',function(h)
+   return string.char(tonumber(h,16)) end))
+  for _,f in ipairs(app.friends or {}) do
+   if f.name==picked then open_friend(f);break end
+  end
+ end
+end
+-- beta.30: opening the app is the widget recovery path
+-- after a reboot (blank tile, layout slot persisted):
+-- rewrite widget.lua fresh and re-register if possible.
+if BANDCHAT_APP_MODE then
+ refresh_widget_script()
+ try_widget_reregister()
 end
 render()
 if BANDCHAT_APP_MODE then boot_mark('S2 ui-ready') end

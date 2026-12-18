@@ -71,7 +71,7 @@ function M.new(native,profile,image,io)
   -- false,'pointer'/'code' = the header is valid but the resident copy is
   -- corrupt: REFUSE, never silently reinstall (see
   -- tests/integration-3.1.33.lua "corruption refusal").
-  check(ptr%4==0 and ptr-size>profile.heap_start and ptr+18928<profile.heap_end,'BLE owner out of bounds')
+  check(ptr%4==0 and ptr-size>profile.heap_start and ptr+18992<profile.heap_end,'BLE owner out of bounds')
   if read(profile.umem_slot,1)[1]~=profile.umem_descriptor then return false,'absent' end
   local header=read(ptr+32,4)
   if not (header[1]==0x36424c45 and header[2]==0x10004 and header[3]==size and header[4]==crc) then return false,'absent' end
@@ -112,14 +112,14 @@ function M.new(native,profile,image,io)
    -- attach to the live resident as-is: verify only that its
    -- header is intact and matches the owner record, never
    -- reinstall, never re-register.
-   check(ptr and ptr%4==0 and ptr-size>profile.heap_start and ptr+18928<profile.heap_end,'BLE owner out of bounds [ATTACH-ONLY]')
+   check(ptr and ptr%4==0 and ptr-size>profile.heap_start and ptr+18992<profile.heap_end,'BLE owner out of bounds [ATTACH-ONLY]')
    local header=read(ptr+32,4)
    check(header[1]==0x36424c45 and header[2]==0x10004 and header[3]==size and header[4]==crc,'BLE resident not live [ATTACH-ONLY]')
    self.recovered_from='ATTACH-ONLY'
   elseif not saved then saved=fresh_install('NO-OWNER')
   elseif not ptr or crc~=profile.image_crc or size~=#image
     or ptr%4~=0 or ptr-size<=profile.heap_start
-    or ptr+18928>=profile.heap_end then
+    or ptr+18992>=profile.heap_end then
    -- beta.5 cold boot: /tmp owner record survives reboot and
    -- overwrite installs; a stale/corrupt pointer must be
    -- evicted and rebuilt, not thrown as 需要重启恢复.
@@ -152,7 +152,7 @@ function M.new(native,profile,image,io)
  -- test to read the server result block at State+776 without a new op.
  function self.peek(offset,count)
   check(self.base,'BLE not started')
-  check(math.type(offset)=='integer' and offset>=0 and offset%4==0 and offset+count*4<=18928,'invalid BLE peek')
+  check(math.type(offset)=='integer' and offset>=0 and offset%4==0 and offset+count*4<=18992,'invalid BLE peek')
   return read(self.base+offset,count)
  end
  function self.suspend()
@@ -163,7 +163,7 @@ function M.new(native,profile,image,io)
  end
  function self.send(op,a,b,data)
   check(not self.closed and not self.pending,'BLE request busy or closed')
-  check(math.type(op)=='integer' and op>=1 and op<=38,'invalid BLE operation')
+  check(math.type(op)=='integer' and op>=1 and op<=40,'invalid BLE operation')
   a,b,data=a or 0,b or 0,data or ''
   check(a>=0 and a<=65535 and b>=0 and b<=65535 and #data<=514,'invalid BLE arguments')
   local h=read(self.base+56,2);check(h[1]==h[2],'previous BLE request still pending')

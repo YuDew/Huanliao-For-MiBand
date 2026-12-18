@@ -11,13 +11,18 @@ os.time = function() return fake_now end
 
 local function make_lvgl()
   local objects = {}
-  local lvgl = {FLAG = {SCROLLABLE = 1, CLICKABLE = 2, HIDDEN = 3},
-    EVENT = {CLICKED = 1, DELETE = 2, SCREEN_UNLOADED = 3, SCREEN_LOADED = 4},
+  local point = {x = 0, y = 0}
+  local lvgl = {FLAG = {SCROLLABLE = 1, CLICKABLE = 2, HIDDEN = 3, GESTURE_BUBBLE = 4},
+    EVENT = {CLICKED = 1, DELETE = 2, SCREEN_UNLOADED = 3, SCREEN_LOADED = 4,
+             PRESSED = 5, RELEASED = 7, PRESS_LOST = 8, GESTURE = 9},
     ALIGN = {TOP_MID = 1, TOP_LEFT = 2, CENTER = 3}}
   function lvgl.HOR_RES() return 212 end
   function lvgl.VER_RES() return 520 end
   function lvgl.OPA(n) return n end
   function lvgl.Font(_, size) return size end
+  lvgl.indev = {get_act = function()
+    return {get_point = function() return point.x, point.y end,
+            get_gesture_dir = function() return 2 end} end}
   local function object(parent, props, kind)
     local o = {parent = parent, props = props, events = {}, flags = {}, kind = kind}
     function o:set(values) for k, v in pairs(values) do self.props[k] = v end end
@@ -37,7 +42,7 @@ local function make_lvgl()
     function timer:delete() end
     return timer
   end
-  return lvgl, objects, function() return timer end
+  return lvgl, objects, function() return timer end, point
 end
 
 local function fake_transport(opts)
@@ -82,7 +87,7 @@ local MAIN_SRC = (arg and arg[1]) or 'lua/p2b_main.lua'
 local CHAT_SRC = (arg and arg[2]) or 'lua/chat.lua'
 local IME_SRC = (arg and arg[3]) or 'lua/ime.lua'
 local function load_app(app_mode, opts)
-  local lvgl, objects, get_timer = make_lvgl()
+  local lvgl, objects, get_timer, point = make_lvgl()
   local BLE = {made = {}}
   function BLE.new()
     local t = fake_transport(opts)
@@ -126,6 +131,9 @@ local function load_app(app_mode, opts)
          and not o.flags[lvgl.FLAG.HIDDEN] then
         for _, c in ipairs(objects) do
           if c.parent == o and c.props.text == text then
+            point.x, point.y = 106, 260
+            if o.events[lvgl.EVENT.PRESSED] then o.events[lvgl.EVENT.PRESSED]() end
+            if o.events[lvgl.EVENT.RELEASED] then o.events[lvgl.EVENT.RELEASED]() end
             o.events[lvgl.EVENT.CLICKED](); return true
           end
         end
@@ -133,8 +141,34 @@ local function load_app(app_mode, opts)
     end
     return false
   end
+  -- beta.14 navigation: home has a blue + capsule opening the
+  -- add/settings menu instead of bottom tabs. Old test flows
+  -- click tab names; route them through the real new UI.
+  local function swipe_back()
+    point.x, point.y = 20, 260
+    objects[1].events[lvgl.EVENT.PRESSED]()
+    point.x, point.y = 140, 266
+    objects[1].events[lvgl.EVENT.RELEASED]()
+    return true
+  end
+  local function click_nav(text)
+    -- beta.19: no back buttons; route old back clicks to swipe.
+    if text == '‹ 返回' or text == '返回' then return swipe_back() end
+    if click(text) then return true end
+    if text == '好友' then
+      for _ = 1, 3 do swipe_back() end
+      return true
+    end
+    local target = text == '添加' and '添加好友' or text
+    if click(target) then return true end
+    for _ = 1, 3 do
+      if click('') and click(target) then return true end
+      swipe_back()
+    end
+    return click('') and click(target)
+  end
   return {lvgl = lvgl, objects = objects, BLE = BLE, visible = visible,
-          click = click, tick = function() get_timer().cb() end,
+          click = click_nav, tick = function() get_timer().cb() end,
           has = function(text) return visible():find(text, 1, true) ~= nil end}
 end
 
@@ -148,7 +182,7 @@ os.remove('/data/bandchat/friends.txt')
 
 local a = load_app(false)
 check(a.has('环聊'), 'release installer title')
-check(a.has('CoolApk@Chengp'), 'author credit on installer')
+check(a.has('酷安：Chengp'), 'author credit on installer')
 check(a.has('版本 1.0.0-beta.1'), 'release version shown')
 check(not a.has('test25'), 'no test build name')
 check(not a.has('日志'), 'no log entry on installer')
@@ -169,18 +203,22 @@ check(t.sent[2] == 38, 'release inject sent')
 t.app = {2, 0x41, 0, 1, 0x3c801000, 0x3c802000, 0x41, 0x42, 0, 0, 0x3c803000, 1, 0, 0}
 t.completed = {op = 38, rc = 0}
 a.tick()
+check(t.sent[3] == 39, 'widget op 39 sent after inject (beta.23)')
+t.completed = {op = 39, rc = 0}
+a.tick()
 check(a.has('安装成功'), 'release installed page friendly')
+check(a.has('WIDGET-OK'), 'installed page shows widget code (beta.24)')
 check(not a.has('APP-OK'), 'no APP-OK code shown')
 check(not a.has('名表'), 'no names-table diag shown')
 check(not a.has('日志'), 'no log button on installed page')
 
 local c = load_app(true)
 check(c.has('环聊'), 'release app title')
-check(c.has('好友') and c.has('添加') and c.has('设置'), 'beta.3 bottom tabs on friend list')
+check(c.has('环聊') and not c.has('设置'), 'beta.18 plus icon, no bottom bar')
 check(c.click('设置'), 'beta.3 settings tab')
 check(c.has('版本 1.0.0-beta.1') or c.has('1.0.0-beta.1'), 'release version in settings')
-check(c.has('CoolApk@Chengp'), 'author in settings')
-check(c.has('删除当前会话记录') and c.has('清空全部记录'), 'delete records entries')
+check(c.has('酷安：Chengp'), 'author in settings')
+check(c.has('删除当前会话记录') and c.has('清空全部数据'), 'delete records entries')
 check(c.click('添加'), 'beta.3 add tab')
 check(c.has('我的配对码'), 'my pairing code on add page')
 check(c.click('1') and c.click('2') and c.click('3') and c.click('4'), 'numeric keypad input')
@@ -203,15 +241,15 @@ end
 step(1); step(23); step(28); step(29); step(35)
 dt.srv[10] = 1; dt.srv[5] = 0x3c900000
 c.tick()
-check(c.has('快捷语') and c.has('打字') and c.has('发送') and c.has('输入消息'), 'beta.3 chat input bar')
+check(c.has('输入消息') and not c.has('打字') and not c.has('快捷语'), 'beta.28 chat bottom capsule')
 check(not c.has('帧 发'), 'no frame counters in chat')
 check(c.has('历史'), 'history count shown instead')
 check(c.has('配对码') or c.has('码'), 'pairing code visible')
 -- render dedup: many idle ticks must not error or lose the page
 for _ = 1, 20 do c.tick() end
-check(c.has('快捷语'), 'chat survives idle ticks')
+check(c.has('输入消息'), 'chat survives idle ticks')
 -- IME still works in release
-check(c.click('打字'), 'release ime page')
+check(c.click('输入消息'), 'release ime page via input card')
 check(c.click('6 mno'), 'release T9 6')
 check(c.click('4 ghi'), 'release T9 4')
 check(c.click('4 ghi'), 'release T9 4b')
@@ -266,12 +304,12 @@ bt1.srv[11] = 1 -- native: already enabled
 bt1.completed = {op = 23, rc = -22}; b1.tick()
 check(not b1.has('对方未响应'), 'beta.4 a no peer false report')
 drive(b1, bt1, {28, 29, 35})
-check(b1.has('快捷语'), 'beta.4 a reaches chat')
+check(b1.has('输入消息'), 'beta.4 a reaches chat')
 -- exit to friend list and re-enter broadcast: no error.
 check(b1.click('‹ 返回'), 'beta.4 a back')
 check(b1.click('添加'), 'beta.4 a add again')
 check(b1.click('广播中'), 'beta.4 a re-enter broadcast')
-check(b1.has('快捷语'), 'beta.4 a re-enter chat, no error')
+check(b1.has('输入消息'), 'beta.4 a re-enter chat, no error')
 
 -- (b) adv step rc but already advertising: straight to chat.
 clean_state()
@@ -281,7 +319,7 @@ drive(b2, bt2, {1, 23, 28, 29})
 check(bt2.sent[#bt2.sent] == 35, 'beta.4 b adv op')
 bt2.srv[10] = 1; bt2.srv[11] = 4
 bt2.completed = {op = 35, rc = 5}; b2.tick()
-check(b2.has('快捷语'), 'beta.4 b already advertising to chat')
+check(b2.has('输入消息'), 'beta.4 b already advertising to chat')
 check(not b2.has('对方未响应'), 'beta.4 b no peer false report')
 
 -- (c) true step failure: bounded retry, truthful title.
@@ -302,7 +340,7 @@ local b4 = load_app(true, {start_failures = 1}); to_add(b4)
 check(#b4.BLE.made == 2, 'beta.4 d transport rebuilt')
 check(not b4.has('对方未响应'), 'beta.4 d no peer false report')
 drive(b4, b4.BLE.made[2], {1, 23, 28, 29, 35})
-check(b4.has('快捷语'), 'beta.4 d reaches chat')
+check(b4.has('输入消息'), 'beta.4 d reaches chat')
 
 -- (e) old broadcast / old connection still live: attach-only
 -- reuse, no re-register, straight to chat / resume adv.
@@ -342,7 +380,7 @@ local bt5 = b5.BLE.made[1]
 check(bt5.attach_only, 'beta.4 e attach-only reuse')
 bt5.srv[11] = 4; bt5.srv[10] = 1
 drive(b5, bt5, {1})
-check(b5.has('快捷语'), 'beta.4 e old broadcast to chat')
+check(b5.has('输入消息'), 'beta.4 e old broadcast to chat')
 check(not b5.has('对方未响应'), 'beta.4 e no peer false report')
 clean_state(); stub_mw(old_srv(3, 0, 1))
 local b6 = load_app(true); to_add(b6)
@@ -350,7 +388,7 @@ local bt6 = b6.BLE.made[1]
 check(bt6.attach_only, 'beta.4 f attach-only reuse')
 bt6.srv[11] = 3
 drive(b6, bt6, {1, 35})
-check(b6.has('快捷语'), 'beta.4 f old connection resumes adv to chat')
+check(b6.has('输入消息'), 'beta.4 f old connection resumes adv to chat')
 -- (g) attach-only fails on own non-live resident: normal
 -- start fallback resumes from native step, no error page.
 clean_state(); stub_mw(old_srv(2, 0, 0))
@@ -363,7 +401,7 @@ check(#b7.BLE.made == 2, 'beta.4 g fallback transport')
 check(not b7.has('对方未响应'), 'beta.4 g no peer false report')
 local bt7 = b7.BLE.made[2]; bt7.srv[11] = 2
 drive(b7, bt7, {1, 29, 35})
-check(b7.has('快捷语'), 'beta.4 g reaches chat')
+check(b7.has('输入消息'), 'beta.4 g reaches chat')
 os.execute = real_execute
 
 -- beta.5 open-path regressions. Cold boot after reboot keeps
@@ -374,37 +412,76 @@ local function write_session(text)
   local f = io.open('/data/bandchat/session.txt', 'wb')
   f:write(text); f:close()
 end
--- (h) cold restore server: silent background restore, stays
--- on friend list, stage OK in settings, tap broadcast chats.
+-- (h) beta.9: remembered server role does NOT auto-broadcast
+-- on open (both bands restored into broadcast and could not
+-- exit). Friend list first, no transport, explicit tap starts
+-- broadcast, 停止广播 exits and clears the persisted role.
 clean_state(); write_session('role=server\ncode=1234\n')
 local h = load_app(true)
-check(h.has('好友') and h.has('添加') and h.has('设置'),
-  'beta.5 h friend list on open')
-h.tick() -- pending restore fires
-check(not h.has('需要重启恢复'), 'beta.5 h no reboot page on open')
+check(h.has('环聊'), 'beta.16 home')
+h.tick()
+check(#h.BLE.made == 0, 'beta.9 h no auto broadcast on open')
+check(not h.has('需要重启恢复'), 'beta.9 h no reboot page on open')
+check(h.click('添加'), 'beta.9 h add tab')
+check(h.has('我是广播端') and not h.has('停止广播'),
+  'beta.9 h not locked in broadcast')
+check(h.click('我是广播端'), 'beta.9 h broadcast tap')
 local ht = h.BLE.made[1]
-check(ht ~= nil, 'beta.5 h restore transport made')
+ht.srv[5] = 0x3c900000
 drive(h, ht, {1, 23, 28, 29, 35})
-check(h.has('好友') and not h.has('快捷语'),
-  'beta.5 h restore stays on friend list')
-check(h.click('设置'), 'beta.5 h settings')
-check(h.has('阶段 OK'), 'beta.5 h stage OK shown')
-check(h.click('添加'), 'beta.5 h add tab')
-check(h.click('广播中'), 'beta.5 h broadcast tap')
-check(h.has('快捷语'), 'beta.5 h manual broadcast to chat')
--- (i) restore start fails twice: degrade to friend list with
--- stage R9, session role cleared, manual retry then works.
+check(h.has('输入消息'), 'beta.9 h manual broadcast to chat')
+for _ = 1, 8 do
+  h.tick()
+  if ht.pending then ht.completed = {op = ht.pending.op, rc = 0} end
+end
+check(h.click('‹ 返回'), 'beta.9 h back to list')
+check(h.click('添加'), 'beta.9 h add again')
+check(h.has('广播中') and h.has('停止广播'),
+  'beta.9 h stop broadcast offered')
+check(h.click('停止广播'), 'beta.9 h stop tap')
+check(ht.sent[#ht.sent] == 27, 'beta.9 h stop op sent')
+ht.completed = {op = 27, rc = 0}; h.tick()
+check(h.has('好友') and h.has('已退出广播'),
+  'beta.9 h stop lands on friend list')
+local hsf = io.open('/data/bandchat/session.txt', 'rb')
+local hs_raw = hsf and hsf:read('*a') or ''; if hsf then hsf:close() end
+check(hs_raw:find('role=server', 1, true) == nil,
+  'beta.9 h persisted role cleared')
+check(h.click('添加'), 'beta.9 h add after stop')
+check(h.has('我是广播端'), 'beta.9 h can choose role again')
+-- settings reset fallback also exits a live broadcast.
+check(h.click('我是广播端'), 'beta.9 h re-broadcast tap')
+for _ = 1, 8 do
+  h.tick()
+  if ht.pending then ht.completed = {op = ht.pending.op, rc = 0} end
+end
+check(h.has('输入消息'), 'beta.9 h re-broadcast reaches chat')
+check(h.click('‹ 返回'), 'beta.9 h back again')
+check(h.click('设置'), 'beta.9 h settings')
+check(h.has('重置连接状态'), 'beta.9 h reset offered')
+check(h.click('重置连接状态'), 'beta.9 h reset tap')
+for _ = 1, 8 do
+  h.tick()
+  if ht.pending then ht.completed = {op = ht.pending.op, rc = 0} end
+end
+check(h.has('好友'), 'beta.9 h reset lands on friend list')
+-- (i) broadcast start fails twice: truthful problem page,
+-- back out and manual retry then works (no lock).
 clean_state(); write_session('role=server\ncode=1234\n')
 local i5 = load_app(true, {start_failures = 2})
 i5.tick()
-check(i5.has('好友'), 'beta.5 i degraded to friend list')
-check(not i5.has('需要重启恢复'), 'beta.5 i no reboot page')
-check(i5.click('设置'), 'beta.5 i settings')
-check(i5.has('阶段 R9'), 'beta.5 i stage R9 shown')
-check(i5.click('添加'), 'beta.5 i add tab')
-check(i5.click('我是广播端'), 'beta.5 i manual broadcast retry')
+check(#i5.BLE.made == 0, 'beta.9 i no boot on open')
+check(i5.click('添加'), 'beta.9 i add tab')
+check(i5.click('我是广播端'), 'beta.9 i broadcast tap')
+-- beta.25: start failure degrades to the friend list with the
+-- graded code, no dead 需要重启恢复 E1 page (beta.24 photo).
+check(not i5.has('需要重启恢复') and i5.has('INIT-START'),
+  'beta.25 i degrade with code, no reboot page')
+check(i5.has('好友'), 'beta.25 i back on friend list')
+check(i5.click('添加'), 'beta.9 i add again')
+check(i5.click('我是广播端'), 'beta.9 i manual retry')
 drive(i5, i5.BLE.made[#i5.BLE.made], {1, 23, 28, 29, 35})
-check(i5.has('快捷语'), 'beta.5 i manual retry reaches chat')
+check(i5.has('输入消息'), 'beta.9 i manual retry reaches chat')
 -- (j) corrupt session: sanitized on open, no restore boot.
 clean_state()
 write_session('role=banana\ncode=12\nfriend_addr=' ..
@@ -429,66 +506,91 @@ check(k5.BLE.made[1] and not k5.BLE.made[1].attach_only,
   'beta.5 k normal start fallback')
 check(k5.has('好友'), 'beta.5 k stays on friend list')
 -- (l) overwrite without reboot, old broadcast live + saved
--- server session: open stays on list, tap enters chat.
+-- server session: open does not auto-attach; explicit tap
+-- reuses the live resident and enters chat.
 clean_state(); write_session('role=server\ncode=1234\n')
 stub_mw(old_srv(4, 1, 0))
 local l5 = load_app(true)
 l5.tick()
 check(l5.has('好友') and not l5.has('需要重启恢复'),
-  'beta.5 l overwrite open on friend list')
+  'beta.9 l overwrite open on friend list')
+check(#l5.BLE.made == 0, 'beta.9 l no auto attach on open')
+check(l5.click('添加'), 'beta.9 l add tab')
+check(l5.click('我是广播端'), 'beta.9 l broadcast tap')
 local lt = l5.BLE.made[1]
-check(lt and lt.attach_only, 'beta.5 l attach-only reuse')
+check(lt and lt.attach_only, 'beta.9 l attach-only reuse')
 lt.srv[11] = 4; lt.srv[10] = 1
 drive(l5, lt, {1})
-check(l5.has('好友'), 'beta.5 l restore stays on list')
-check(l5.click('添加'), 'beta.5 l add tab')
-check(l5.click('广播中'), 'beta.5 l broadcast tap')
-check(l5.has('快捷语'), 'beta.5 l enters chat')
+check(l5.has('输入消息'), 'beta.9 l enters chat')
 os.execute = real_execute
 
--- beta.6 phone connection: add-page entry, pairing code shown,
--- raw phone write becomes a bubble, band phrase notifies bare
--- text, phone friend + session kind persist across reopen.
+-- beta.9 phone connection removed: no add-page entry; a
+-- legacy phone friend + kind=phone session opens harmlessly,
+-- history only, no phone mode restored.
 clean_state()
 local m = load_app(true)
-check(m.click('添加'), 'beta.6 phone add tab')
-check(m.has('手机连接'), 'beta.6 phone entry on add page')
-check(m.has('我的配对码'), 'beta.6 pairing code shown')
-check(m.click('手机连接'), 'beta.6 phone tap')
-local mt = m.BLE.made[1]
-drive(m, mt, {1, 23, 28, 29, 35})
-check(m.has('手机') and m.has('快捷语'), 'beta.6 phone chat page')
-mt.srv[54] = 1; mt.srv[56] = 1
-mt.srv[40] = 1; mt.srv[41] = 5; mt.srv[42] = 1
-mt.srv[46] = 0x6c6c6568; mt.srv[47] = 0x6f
-for _ = 1, 8 do m.tick() end
-check(m.has('hello'), 'beta.6 raw hello bubble')
-check(m.click('快捷语'), 'beta.6 phrases')
-check(m.click('你好'), 'beta.6 send phrase')
-for _ = 1, 8 do
-  if mt.sent[#mt.sent] == 37 then break end
-  m.tick()
-end
-check(mt.sent[#mt.sent] == 37, 'beta.6 notify op sent')
-check(mt.sent_data[#mt.sent_data] == '你好',
-  'beta.6 notify is bare text for phone')
-local ff = io.open('/data/bandchat/friends.txt', 'rb')
-local friends_raw = ff and ff:read('*a') or ''; if ff then ff:close() end
-check(friends_raw:find('phone', 1, true) ~= nil
-  and friends_raw:find('手机', 1, true) ~= nil,
-  'beta.6 phone friend persisted')
-local sf = io.open('/data/bandchat/session.txt', 'rb')
-local session_raw = sf and sf:read('*a') or ''; if sf then sf:close() end
-check(session_raw:find('kind=phone', 1, true) ~= nil,
-  'beta.6 phone session kind persisted')
+check(m.click('添加'), 'beta.9 phone-removed add tab')
+check(not m.has('手机连接'), 'beta.9 no phone entry on add page')
+check(m.has('我是广播端'), 'beta.9 broadcast entry present')
+check(m.has('我的配对码'), 'beta.9 pairing code shown')
+clean_state()
+os.execute('mkdir -p /data/bandchat')
+local mff = io.open('/data/bandchat/friends.txt', 'wb')
+mff:write('phone\t手机\t1234\thello\n'); mff:close()
+write_session('role=server\nkind=phone\ncode=1234\n')
 local m2 = load_app(true)
-check(m2.has('手机'), 'beta.6 phone friend after reopen')
 m2.tick()
-check(not m2.has('需要重启恢复'), 'beta.6 reopen no error page')
-local mt2 = m2.BLE.made[1]
-check(mt2 ~= nil, 'beta.6 reopen restore transport')
-drive(m2, mt2, {1, 23, 28, 29, 35})
-check(m2.has('好友'), 'beta.6 reopen stays friend list')
+check(m2.has('手机'), 'beta.9 legacy phone friend listed')
+check(#m2.BLE.made == 0, 'beta.9 phone session not restored')
+check(not m2.has('需要重启恢复'), 'beta.9 legacy phone no error')
+check(m2.click('添加'), 'beta.9 legacy add tab')
+check(not m2.has('手机连接'), 'beta.9 legacy no phone entry')
+
+-- beta.8 single-sided pairing: broadcast band tapping 配对连接
+-- must NOT flip to client (beta.7 photo: both bands clients,
+-- nobody advertising); a pair frame auto-accepts, shows the
+-- peer nickname connected, no code entry on the broadcast side.
+clean_state()
+local n = load_app(true)
+check(n.click('添加'), 'beta.8 add tab')
+local my_code = n.visible():match('我的配对码\n(%d%d%d%d)')
+check(my_code ~= nil, 'beta.8 my code readable')
+check(n.click('我是广播端'), 'beta.8 broadcast tap')
+local nt = n.BLE.made[1]
+drive(n, nt, {1, 23, 28, 29, 35})
+nt.srv[10] = 1; nt.srv[5] = 0x3c900000
+for _ = 1, 4 do n.tick() end
+check(n.has('输入消息'), 'beta.8 broadcast waits in chat')
+check(n.click('‹ 返回'), 'beta.8 back to list')
+check(n.click('添加'), 'beta.8 add again')
+check(n.has('对方输你的码即可'), 'beta.8 broadcast hint on add page')
+for d in my_code:gmatch('%d') do check(n.click(d), 'beta.8 digit ' .. d) end
+local made_before = #n.BLE.made
+check(n.click('配对连接'), 'beta.8 pair-connect tap while broadcasting')
+check(#n.BLE.made == made_before, 'beta.8 no client transport stacked')
+check(n.has('你是广播端'), 'beta.8 role-lock notice')
+check(n.has('输入消息'), 'beta.8 still in broadcast chat')
+-- peer pair frame arrives: auto-accept, nickname + connected.
+for _ = 1, 8 do n.tick(); if nt.pending then nt.completed = {op = nt.pending.op, rc = 0} end end
+local frame = Chat.frame(4, 0, 0, 1, my_code .. '|\229\136\157\232\147\157')
+nt.srv[54] = 1; nt.srv[56] = 1
+nt.srv[40] = 1; nt.srv[41] = #frame; nt.srv[42] = 1
+for i = 46, 53 do nt.srv[i] = 0 end
+for i = 1, #frame do
+  local w = 46 + math.floor((i - 1) / 4)
+  nt.srv[w] = nt.srv[w] + frame:byte(i) * 256 ^ ((i - 1) % 4)
+end
+for _ = 1, 60 do
+  n.tick()
+  if nt.pending then nt.completed = {op = nt.pending.op, rc = 0} end
+end
+check(n.has('\229\136\157\232\147\157'), 'beta.8 peer nickname shown')
+check(n.has('已连接'), 'beta.8 connected status after pair')
+local nf = io.open('/data/bandchat/friends.txt', 'rb')
+local nfr = nf and nf:read('*a') or ''; if nf then nf:close() end
+check(nfr:find('\229\136\157\232\147\157', 1, true) ~= nil,
+  'beta.8 peer friend persisted')
 
 clean_state()
 print('release lua tests passed: ' .. tests)
+
