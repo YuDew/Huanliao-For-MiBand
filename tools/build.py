@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 from elf_image import linked_binary
 from watchface import repack
+from watchface_q66 import repack_q66
 import release as release_mod
 
 WATCHFACE_ID = '000000399920'
@@ -103,7 +104,7 @@ def lua(value):
     raise ValueError(f'unsupported Lua value {value!r}')
 
 
-def metadata(firmware, profile_path):
+def metadata(firmware, profile_path, image_base=IMAGE_BASE):
     """Target profile, plus the firmware words every recovered entry depends on."""
     profile = json.loads(Path(profile_path).read_text())
     if profile['schema'] != 1:
@@ -115,7 +116,7 @@ def metadata(firmware, profile_path):
     result['fingerprints'] = []
     for item in profile['fingerprint_spans']:
         address, size = int(item['address'], 16), item['size']
-        offset = address - IMAGE_BASE
+        offset = address - image_base
         if address % 4 or size % 4 or not 4 <= size <= 256 or not 0 <= offset <= len(firmware) - size:
             raise ValueError('invalid fingerprint span')
         result['fingerprints'].append(dict(address=address, words=list(struct.unpack_from(f'<{size // 4}I', firmware, offset))))
@@ -125,12 +126,13 @@ def metadata(firmware, profile_path):
 def build(out, firmware_path, template_path, profile_path=None, abi_path=None,
           loader_path=None, package_name=None, revision=None, extra_fingerprints=None,
           app=None, face_id=None, title=None, release=False, version=None,
-          obfuscate=True, icon_path=None):
+          obfuscate=True, icon_path=None, bridge_path=None,
+          image_base=IMAGE_BASE, container='o66'):
     out, work = Path(out), Path(out) / 'build'
     out.mkdir(parents=True, exist_ok=True)
     work.mkdir(exist_ok=True)
     firmware = Path(firmware_path).read_bytes()
-    profile = metadata(firmware, profile_path or ROOT / 'tools/target-profile.json')
+    profile = metadata(firmware, profile_path or ROOT / 'tools/target-profile.json', image_base)
     if package_name is None:
         package_name = PACKAGE_NAME
     if revision is None:
@@ -154,7 +156,7 @@ def build(out, firmware_path, template_path, profile_path=None, abi_path=None,
     addresses = sorted(addresses | {a & ~3 for a in extra_fingerprints})
     evidence = []
     for address in addresses:
-        data = firmware[address - IMAGE_BASE:address - IMAGE_BASE + 16]
+        data = firmware[address - image_base:address - image_base + 16]
         profile['fingerprints'].append(dict(address=address, words=list(struct.unpack('<4I', data))))
         evidence.append(dict(address=f'0x{address:08x}', bytes=data.hex(), sha256=hashlib.sha256(data).hexdigest()))
 
@@ -166,9 +168,12 @@ def build(out, firmware_path, template_path, profile_path=None, abi_path=None,
     src_dir.mkdir(exist_ok=True)
     (src_dir / 'abi.h').write_text(abi)
     staged = []
-    for source in (ROOT / 'native/entry.S', ROOT / 'native/bridge.c'):
+    for source in (ROOT / 'native/entry.S', Path(bridge_path or ROOT / 'native/bridge.c')):
         staged.append(src_dir / source.name)
         (src_dir / source.name).write_bytes(source.read_bytes())
+    if staged[1].name != 'bridge.c':
+        (src_dir / 'bridge.c').write_bytes(staged[1].read_bytes())
+        staged[1] = src_dir / 'bridge.c'
     objects = []
     for source in staged:
         obj = work / (source.stem + '.o')
@@ -288,7 +293,8 @@ def build(out, firmware_path, template_path, profile_path=None, abi_path=None,
     if app == 'p2b':
         (out / 'bandchat_app.lua').write_text(shell)
         run('luac5.4', '-p', out / 'bandchat_app.lua')
-    (out / package_name).write_bytes(repack(Path(template_path).read_bytes(), source.encode(),
+    pack = repack_q66 if container == 'q66' else repack
+    (out / package_name).write_bytes(pack(Path(template_path).read_bytes(), source.encode(),
                                            face_id=face_id, title=title))
 
     names = ['payload.bin', 'profile.lua', 'abi-evidence.json', 'main.lua', package_name]
@@ -332,6 +338,12 @@ def main():
                         help='release UI but readable chunks (open source)')
     parser.add_argument('--icon', type=Path, default=None,
                         help='icon.bin to embed in the installer')
+    parser.add_argument('--bridge', type=Path, default=None,
+                        help='native bridge C source (default: native/bridge.c)')
+    parser.add_argument('--image-base', type=lambda x: int(x, 0), default=IMAGE_BASE,
+                        help='firmware code-view base (default: 0x0c0a0000)')
+    parser.add_argument('--container', default='o66', choices=('o66', 'q66'),
+                        help='watchface container repack variant')
     parser.add_argument('--version', default=None,
                         help='release version string shown on band')
     args = parser.parse_args()
@@ -343,7 +355,9 @@ def main():
           package_name=args.package, revision=args.revision, extra_fingerprints=extra,
           app=args.app, face_id=args.face_id, title=args.title,
           release=args.release, version=args.version,
-          obfuscate=not args.no_obfuscate, icon_path=args.icon)
+          obfuscate=not args.no_obfuscate, icon_path=args.icon,
+          bridge_path=args.bridge, image_base=args.image_base,
+          container=args.container)
 
 
 if __name__ == '__main__':

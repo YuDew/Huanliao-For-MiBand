@@ -2669,7 +2669,7 @@ render=function()
   -- into the first friend's chat. Friend cards here enter
   -- chat directly and write nothing; only a tap on the real
   -- system widget writes widget.txt.
-  header('好友小组件','系统小部件 · beta.34')
+  header('好友小组件','系统小部件 · 实验性功能')
   if #app.friends==0 then
    button(1,'暂无好友',112,58,function()go('add')end,'card')
   else
@@ -2691,7 +2691,7 @@ render=function()
     app.work.attaching=true;send_op(1)
    else app.widget_note='请先回表盘重新安装环聊' end
   end,'primary')
-  text(5,'添加后在系统小部件页点好友',418,14,24,DS.muted)
+  text(5,'实验性：添加后在系统小部件页点好友',418,14,24,DS.muted)
   draw_plus()
  elseif app.page=='add' then
   header('添加好友')
@@ -2745,7 +2745,7 @@ render=function()
   end,'row')
   button(6,'重置连接状态',252,42,reset_connection,'stop')
   local half_s=math.floor((width-44)/2)
-  button(5,'小组件',300,40,function()go('widget')end,nil,true,16,half_s)
+  button(5,'小组件·实验性',300,40,function()go('widget')end,nil,true,16,half_s)
   key(20,'使用说明',28+half_s,300,half_s,40,function()app.help_return='settings';go('help')end,nil,true,15)
   -- beta.28: bottom is version + author; stage code kept
   -- small underneath for photo diagnosis.
