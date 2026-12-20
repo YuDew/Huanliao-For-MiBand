@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>环聊 · 无手机手环对手环蓝牙聊天</title>
+<meta name="description" content="环聊：小米手环 10 / 10 NFC 无需手机，两只手环通过蓝牙直接聊天。配对码一次配对、好友点开直连、聊天记录保存、九键中文输入。">
+<link rel="icon" href="icon.png">
+<style>
+  :root{
+    --bg:#060b18; --bg2:#0a1428; --card:#0e1a33; --line:#1c2c4d;
+    --text:#eef3ff; --muted:#9db1d6; --blue:#2f7bff; --blue2:#5ea2ff;
+    --green:#2ee6a8; --amber:#ffb454;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
+    background:radial-gradient(1100px 620px at 50% -120px,#16336b 0%,var(--bg) 58%) ,var(--bg);
+    color:var(--text); line-height:1.65;
+  }
+  a{color:var(--blue2);text-decoration:none}
+  a:hover{text-decoration:underline}
+  .wrap{max-width:1020px;margin:0 auto;padding:0 22px}
+  header{padding:22px 0;display:flex;align-items:center;gap:12px}
+  header img{width:40px;height:40px;border-radius:50%}
+  header .name{font-size:20px;font-weight:700;letter-spacing:.04em}
+  header nav{margin-left:auto;display:flex;gap:22px;font-size:15px}
+  header nav a{color:var(--muted)}
+  .hero{text-align:center;padding:56px 0 34px}
+  .hero img.icon{width:128px;height:128px;border-radius:50%;box-shadow:0 18px 50px rgba(47,123,255,.45)}
+  .hero h1{font-size:54px;letter-spacing:.12em;margin:22px 0 6px}
+  .hero .slogan{font-size:21px;color:var(--blue2);font-weight:600}
+  .hero p.sub{color:var(--muted);max-width:640px;margin:16px auto 0;font-size:16px}
+  .badges{margin-top:20px;display:flex;gap:10px;justify-content:center;flex-wrap:wrap}
+  .badge{border:1px solid var(--line);background:rgba(14,26,51,.75);color:var(--muted);
+    padding:5px 14px;border-radius:999px;font-size:13px}
+  .badge b{color:var(--green);font-weight:600}
+  .cta{margin-top:30px;display:flex;gap:14px;justify-content:center;flex-wrap:wrap}
+  .btn{display:inline-block;padding:14px 30px;border-radius:999px;font-size:16px;font-weight:700}
+  .btn.primary{background:linear-gradient(135deg,var(--blue),#1b56d6);color:#fff;
+    box-shadow:0 12px 32px rgba(47,123,255,.4)}
+  .btn.primary:hover{text-decoration:none;filter:brightness(1.1)}
+  .btn.ghost{border:1px solid var(--line);color:var(--text);background:rgba(14,26,51,.6)}
+  .btn.ghost:hover{text-decoration:none;border-color:var(--blue)}
+  .cta .note{width:100%;color:var(--muted);font-size:13px}
+  .promo{margin:44px auto 8px;max-width:880px}
+  .promo img{width:100%;border-radius:20px;border:1px solid var(--line);display:block}
+  section{padding:52px 0 8px}
+  h2{font-size:30px;text-align:center;margin-bottom:8px}
+  .sec-sub{text-align:center;color:var(--muted);margin-bottom:32px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px}
+  .card{background:linear-gradient(160deg,var(--card),var(--bg2));border:1px solid var(--line);
+    border-radius:18px;padding:24px}
+  .card .t{font-size:18px;font-weight:700;margin-bottom:8px}
+  .card .t span{color:var(--blue2)}
+  .card p{color:var(--muted);font-size:15px}
+  .steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:16px;counter-reset:step}
+  .step{background:rgba(14,26,51,.55);border:1px solid var(--line);border-radius:18px;padding:22px}
+  .step::before{counter-increment:step;content:counter(step);display:flex;align-items:center;justify-content:center;
+    width:34px;height:34px;border-radius:50%;background:var(--blue);color:#fff;font-weight:700;margin-bottom:12px}
+  .step .t{font-weight:700;margin-bottom:6px}
+  .step p{color:var(--muted);font-size:14px}
+  .warn{border:1px solid #4d3a14;background:rgba(255,180,84,.07);border-radius:18px;padding:22px 26px}
+  .warn .t{color:var(--amber);font-weight:700;margin-bottom:8px}
+  .warn p,.warn li{color:#d8c9a8;font-size:15px}
+  .warn ul{margin-left:20px}
+  .dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px}
+  .dl .card{text-align:left}
+  .dl .ver{font-size:13px;color:var(--green);font-weight:700;letter-spacing:.06em}
+  .dl .ver.pre{color:var(--amber)}
+  .dl h3{font-size:20px;margin:6px 0 8px}
+  .dl p{margin-bottom:16px}
+  .faq .card{margin-bottom:14px}
+  .faq .q{font-weight:700;margin-bottom:6px}
+  footer{margin-top:70px;border-top:1px solid var(--line);padding:34px 0 46px;
+    text-align:center;color:var(--muted);font-size:14px}
+  footer .links{display:flex;gap:22px;justify-content:center;margin-bottom:14px;flex-wrap:wrap}
+  @media (max-width:560px){
+    .hero h1{font-size:42px}
+    header nav{gap:14px;font-size:14px}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <img src="icon.png" alt="环聊图标">
+    <div class="name">环聊</div>
+    <nav>
+      <a href="#features">功能</a>
+      <a href="#install">安装</a>
+      <a href="#download">下载</a>
+      <a href="https://github.com/YuDew/Huanliao-For-MiBand">GitHub</a>
+    </nav>
+  </header>
+
+  <div class="hero">
+    <img class="icon" src="icon.png" alt="环聊">
+    <h1>环聊</h1>
+    <div class="slogan">无手机 · 手环对手环蓝牙聊天</div>
+    <p class="sub">两只小米手环不用带手机，靠蓝牙直接聊天。表盘负责安装，
+      聊天在应用列表的「环聊」里完成；配对一次，之后好友点开直连。</p>
+    <div class="badges">
+      <span class="badge">小米手环 10 / 10 NFC</span>
+      <span class="badge">固件 3.1.33</span>
+      <span class="badge"><b>双环互通已真机证明</b></span>
+      <span class="badge">开源 GPL-3.0</span>
+    </div>
+    <div class="cta">
+      <a class="btn primary" href="https://github.com/YuDew/Huanliao-For-MiBand/releases/tag/v1.0.0">下载 1.0.0 Release 第一版</a>
+      <a class="btn ghost" href="https://github.com/YuDew/Huanliao-For-MiBand">查看源码</a>
+      <div class="note">手环 11 适配包为预发布版（尚未真机证明），见下方下载区。手环 10 与 11 的包不要混装。</div>
+    </div>
+    <div class="promo"><img src="assets/promo.png" alt="环聊宣传图"></div>
+  </div>
+
+  <section id="features">
+    <h2>它能做什么</h2>
+    <p class="sec-sub">为「上课、运动、没带手机」这些场景而生</p>
+    <div class="grid">
+      <div class="card"><div class="t"><span>配对码</span>一次配对</div>
+        <p>广播端显示 4 位配对码，连接端输码即可，广播端自动接受。同一设备不用二次配对，之后在好友列表点开直连。</p></div>
+      <div class="card"><div class="t"><span>已达</span>回执</div>
+        <p>消息分帧发送、确认重发，对方收到后气泡显示「已达」。双环持续互发已在真机上验证。</p></div>
+      <div class="card"><div class="t"><span>记录</span>重启不丢</div>
+        <p>好友与聊天记录保存在手环用户分区。重启后应用入口消失，回表盘重装即可，记录还在。</p></div>
+      <div class="card"><div class="t"><span>九键</span>中文输入</div>
+        <p>九键拼音 + 英文多击 + 123 数字模式，快捷短语在输入页顶部点选发送，聊天记录平滑滑动浏览。</p></div>
+      <div class="card"><div class="t"><span>原生</span>澎湃OS 风格</div>
+        <p>顶部居中时间贴合屏幕弧度，主页宽蓝色「+」胶囊进菜单，右滑逐级返回，界面与系统应用一致。</p></div>
+      <div class="card"><div class="t"><span>小组件</span>实验性</div>
+        <p>可注册进系统「添加小部件」列表显示好友、点好友直达聊天。尚在真机验证中，不想用可以不添加，不影响聊天本体。</p></div>
+    </div>
+  </section>
+
+  <section id="install">
+    <h2>怎么安装</h2>
+    <p class="sec-sub">先在备用手环上试，确认正常再装主力环</p>
+    <div class="steps">
+      <div class="step"><div class="t">下载表盘包</div>
+        <p>在下方下载对应型号的 .bin 文件。手环 10 / 10 NFC 用正式版，手环 11 用预发布版，不要混装。</p></div>
+      <div class="step"><div class="t">同步到手环</div>
+        <p>用 AstroBox 等工具把表盘同步到手环。同步卡住或重启时，先重启手环、删掉旧环聊表盘再重试。</p></div>
+      <div class="step"><div class="t">安装到应用列表</div>
+        <p>打开环聊表盘，按提示安装。完成后应用列表里会出现「环聊」。</p></div>
+      <div class="step"><div class="t">配对开聊</div>
+        <p>一只环点「添加好友」广播显示配对码，另一只输码配对。之后好友列表点开就能聊。</p></div>
+    </div>
+  </section>
+
+  <section id="download">
+    <h2>下载</h2>
+    <p class="sec-sub">全部版本与更新说明在 GitHub Releases</p>
+    <div class="dl">
+      <div class="card">
+        <div class="ver">正式版 · 手环 10 / 10 NFC</div>
+        <h3>环聊 1.0.0 Release 第一版</h3>
+        <p>对应构建 beta.33，固件 3.1.33。双环 1 对 1 互通已真机证明；系统小组件为实验性功能。</p>
+        <a class="btn primary" href="https://github.com/YuDew/Huanliao-For-MiBand/releases/tag/v1.0.0">去下载</a>
+      </div>
+      <div class="card">
+        <div class="ver pre">预发布 · 手环 11 / 11 NFC</div>
+        <h3>环聊 1.0.0 手环11适配版</h3>
+        <p>基于 beta.33 适配 q66 固件 4.100.211，静态逆向 + 模拟验证完成，尚未真机证明。备用手环 11 先测，报错拍照停步。</p>
+        <a class="btn ghost" href="https://github.com/YuDew/Huanliao-For-MiBand/releases/tag/v1.0.0-q66">去下载</a>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <div class="warn">
+      <div class="t">使用前请知道</div>
+      <ul>
+        <li>仅支持标注的型号与固件版本，其他固件未适配，混装不同型号的包有风险。</li>
+        <li>重启后应用入口会消失，这是当前形态的正常现象：回表盘重装即可，好友与记录不丢。</li>
+        <li>群聊多连接、熄屏长时间驻留仍在验证中；系统小组件为实验性功能，可能空白或需重跑安装器恢复。</li>
+        <li>首次测试请用备用手环；如遇重启，重启后重新打开表盘安装即可恢复。</li>
+      </ul>
+    </div>
+  </section>
+
+  <section class="faq">
+    <h2>常见问题</h2>
+    <p class="sec-sub">&nbsp;</p>
+    <div class="card"><div class="q">需要手机在旁边吗？</div>
+      <p>不需要。聊天是手环与手环之间的蓝牙直连，手机只在安装表盘时用一次。</p></div>
+    <div class="card"><div class="q">能和手机聊天吗？</div>
+      <p>不能。环聊只做手环对手环，手机连接模式已移除。</p></div>
+    <div class="card"><div class="q">聊天记录会丢吗？</div>
+      <p>记录存在手环用户分区，重启、应用入口消失都不丢；只有手动清空数据或运行清理表盘才会删除。</p></div>
+    <div class="card"><div class="q">手环 11 能用吗？</div>
+      <p>适配包已发布为预发布版，但还没有真机证明。请用备用手环 11 分步测试，出现错误码拍照反馈。</p></div>
+  </section>
+
+  <footer>
+    <div class="links">
+      <a href="https://github.com/YuDew/Huanliao-For-MiBand">GitHub 仓库</a>
+      <a href="https://github.com/YuDew/Huanliao-For-MiBand/releases">全部版本</a>
+      <a href="https://github.com/YuDew/Huanliao-For-MiBand/issues">反馈问题</a>
+    </div>
+    <div>环聊 · 作者 酷安：Chengp · 开源协议 GPL-3.0</div>
+    <div>本项目与小米公司无关。小米手环为小米公司的产品名称。</div>
+  </footer>
+</div>
+</body>
+</html>
